@@ -19,13 +19,17 @@ from collections import Counter
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
+from .. import ipc, maintenance
 from ..attachments import read_attachment
-from ..config import ModelSpec, deadline, model_map, resolve, runtime
+from ..config import TIMEOUT_ERRORS, ModelSpec, deadline, model_map, resolve, runtime
+from ..delivery import deliver
 from ..orca import (
+    ORCA_MISSING_AGENT_CODES,
     _is_assistant_item,
     _journal_text,
     _journal_turn,
     _native_mutation,
+    _orca_error_code,
     native_call,
     run_process,
 )
@@ -53,7 +57,7 @@ def configure(config):
     LOGS_DIR = BRIDGE_DIR / "logs"
     CONFIG_PATH = BRIDGE_DIR / "config.json"
     SESSIONS_PATH = STATE_DIR / "sessions.json"
-    SOCKET_PATH = STATE_DIR / "bridge.sock"
+    SOCKET_PATH = ipc.endpoint(STATE_DIR)
     BOT_HOME = Path(config["bot_home"])
     BOT_NAME = config["bot_name"]
     OWNER_NAME = config.get("owner_name", "主人")
@@ -80,7 +84,7 @@ SLASH_COMMAND_RE = re.compile(r"^/[a-zA-Z][a-zA-Z0-9_-]*(?:\s|$)")
 TERMINAL_TURN_STATES = frozenset({"completed", "interrupted", "unverifiable"})
 WX_TURN_RE = re.compile(
     r"^(?:\[wx-turn:([0-9a-f]{12})\]|"
-    r"\[微信专属会话 · 来自{OWNER_NAME} \| wx-turn:([0-9a-f]{12}) \| 模型:[^\n]+\])$",
+    r"\[微信专属会话 · 来自[^\n|]+ \| wx-turn:([0-9a-f]{12}) \| 模型:[^\n]+\])$",
     re.MULTILINE,
 )
 
@@ -91,6 +95,7 @@ logger = logging.getLogger("orca.weixin.bridge")
 class WeixinTurn:
     marker: str = dataclasses.field(default_factory=lambda: uuid.uuid4().hex[:12])
     superseded: bool = False
+    batch: list = dataclasses.field(default_factory=list)
     stopping: bool = False
     native_sid: str = ""
     store_sid: str = ""
@@ -107,8 +112,10 @@ def resolve_model_spec(raw: str) -> Optional[ModelSpec]:
     return resolve(raw, _PRESET_MAP)
 
 
-async def run_orca_json(*args: str, timeout: float = 30.0) -> Dict[str, Any]:
-    return await _run_orca_process((ORCA_BIN, *args, "--json"), "orca " + " ".join(args[:2]), timeout)
+async def run_orca_json(*args: str, timeout: float = 30.0, allow_error_json=False) -> Dict[str, Any]:
+    return await _run_orca_process(
+        (ORCA_BIN, *args, "--json"), "orca " + " ".join(args[:2]), timeout, allow_error_json=allow_error_json
+    )
 
 
 async def run_orca_native_json(method, params, *, timeout=15.0):
@@ -301,12 +308,7 @@ class OrcaWeixinBridge:
                         "Could not initialize assistant delivery baseline for %s: %s", sid[:8], exc
                     )
 
-        if SOCKET_PATH.exists():
-            with contextlib.suppress(OSError):
-                SOCKET_PATH.unlink()
-        self._ipc_server = await asyncio.start_unix_server(self._handle_ipc_client, path=str(SOCKET_PATH))
-        with contextlib.suppress(OSError):
-            SOCKET_PATH.chmod(0o600)
+        self._ipc_server = await ipc.start(self, SOCKET_PATH)
         self._watcher_task = asyncio.create_task(self._async_session_watcher(), name="orca-session-watcher")
         logger.info("OrcaWeixinBridge started; IPC socket at %s", SOCKET_PATH)
 
@@ -329,9 +331,7 @@ class OrcaWeixinBridge:
         if self._ipc_server:
             self._ipc_server.close()
             await self._ipc_server.wait_closed()
-        if SOCKET_PATH.exists():
-            with contextlib.suppress(OSError):
-                SOCKET_PATH.unlink()
+            SOCKET_PATH.unlink(missing_ok=True)
         await self.wx.stop()
         logger.info("OrcaWeixinBridge stopped")
 
@@ -342,14 +342,26 @@ class OrcaWeixinBridge:
             return False
         try:
             chats_resp = await run_orca_json("bot", "chats", "--bot", BOT_NAME, "--all")
-            chats = ((chats_resp.get("result") or {}).get("chats")) or []
+            chats = (chats_resp.get("result") or {}).get("chats")
+            if chats_resp.get("ok") is not True or not isinstance(chats, list):
+                raise RuntimeError("Could not list Orca chats")
             for ch in chats:
                 if ch.get("id") == session_id:
-                    return not bool(ch.get("closed"))
-            resp = await run_orca_json("agent", "show", f"orca_session_id:{session_id}")
-            return bool(resp.get("ok") and (resp.get("result") or {}).get("orcaSessionId"))
+                    return ch.get("closed") is not True
+            resp = await run_orca_json(
+                "agent", "show", f"orca_session_id:{session_id}", allow_error_json=True
+            )
+            result = resp.get("result") or {}
+            if resp.get("ok") and result.get("orcaSessionId") == session_id:
+                if result.get("closed") is True:
+                    return False
+                if result.get("kind") == "chat":
+                    return True
+            if _orca_error_code(resp) in ORCA_MISSING_AGENT_CODES:
+                return False
+            raise RuntimeError("Orca did not confirm chat availability")
         except Exception:
-            return False
+            raise RuntimeError("无法确认现有微信会话，请稍后重试") from None
 
     async def _get_session_show(self, session_id: str) -> Tuple[str, int]:
         resp = await run_orca_json("agent", "show", f"orca_session_id:{session_id}")
@@ -462,7 +474,7 @@ class OrcaWeixinBridge:
 
     def _format_models_help(self, peer_id: str, current_sid: str, spec: ModelSpec) -> str:
         lines = [
-            "🤖 **Bot 微信专属会话 · 模型与指令**",
+            f"🤖 **{BOT_NAME} 微信专属会话 · 模型与指令**",
             f"- **当前模型**：`{spec.key}` — {spec.label}",
             f"- **Orca 会话**：`{current_sid[:8]}…`（微信 · {BOT_NAME}）",
             "",
@@ -505,7 +517,7 @@ class OrcaWeixinBridge:
             state, _ = await self._get_session_show(sid)
             busy = sid in self._active_turns or state == "working"
             msg = (
-                "📡 **Bot 微信网关状态**\n"
+                f"📡 **{BOT_NAME} 微信网关状态**\n"
                 f"- **状态**：{'⏳ 思考/执行中 (`working`)' if busy else '✅ 空闲就绪 (`idle`)'}\n"
                 f"- **当前模型**：`{spec.key}` ({spec.label})\n"
                 f"- **Orca 会话 ID**：`{sid}`\n"
@@ -529,15 +541,7 @@ class OrcaWeixinBridge:
                 )
                 return True
 
-            p = self.store.peer(peer_id)
-            prev_spec = self.store.get_active_spec(peer_id)
-            prev_sid = str((p.get("sessions") or {}).get(prev_spec.key) or "")
-            self.store.set_active_spec(peer_id, spec)
-            sid, _, created_new = await self.ensure_peer_session(peer_id, force_new=False)
-            if prev_sid and prev_sid != sid:
-                p["pending_handoff_from"] = prev_sid
-                self.store.save()
-
+            sid, _, created_new = await self._switch_model(peer_id, spec)
             # If user wrote `/model codex 顺便帮我看下...`, execute the trailing prompt immediately!
             trailing_prompt = parts[2].strip() if len(parts) >= 3 else ""
             await self.wx.send_text(
@@ -558,14 +562,12 @@ class OrcaWeixinBridge:
                         peer_id, f"⚠️ 未识别的模型 `{parts[1].strip()}`，发送 `/model` 查看可用列表。"
                     )
                     return True
-                self.store.set_active_spec(peer_id, target_spec)
-            p = self.store.peer(peer_id)
-            p["pending_handoff_from"] = None
-            self.store.save()
-            sid, spec, _ = await self.ensure_peer_session(peer_id, force_new=True)
+            else:
+                target_spec = self.store.get_active_spec(peer_id)
+            sid, spec, _ = await self._switch_model(peer_id, target_spec, force_new=True)
             await self.wx.send_text(
                 peer_id,
-                f"🆕 已开启全新 **Bot** 微信会话\n- **模型**：{spec.label} (`{spec.key}`)\n- **会话 ID**：`{sid[:8]}…`",
+                f"🆕 已开启全新 **{BOT_NAME}** 微信会话\n- **模型**：{spec.label} (`{spec.key}`)\n- **会话 ID**：`{sid[:8]}…`",
             )
             if len(parts) >= 3 and parts[2].strip():
                 follow_event = dataclasses.replace(event, text=parts[2].strip())
@@ -691,7 +693,7 @@ class OrcaWeixinBridge:
                             "message": "已清空当前会话上下文，模型和 Orca 会话 ID 保持不变。",
                         }
                     return {"session_id": sid, **result}
-            except TimeoutError:
+            except TIMEOUT_ERRORS:
                 return {
                     "ok": False,
                     "error": f"等待 `/{command}` 超时，Orca 尚未确认结果。请在 Orca 核对后再试。",
@@ -775,26 +777,70 @@ class OrcaWeixinBridge:
     async def on_weixin_message(self, event: InboundWeixinMessage) -> None:
         if self._stopping:
             return
-        if await self._try_handle_slash_command(event):
+        if (event.text or "").lstrip().startswith("/") and not event.media_paths:
+            self._track_turn_task(asyncio.create_task(self._handle_message(event)))
+            return
+        await self._handle_message(event)
+
+    async def _handle_message(self, event):
+        try:
+            if await self._try_handle_slash_command(event):
+                return
+        except Exception:
+            await self.wx.send_text(event.chat_id, "⚠️ 微信指令执行失败，请稍后重试。")
             return
         is_slash_command = SLASH_COMMAND_RE.match((event.text or "").lstrip()) is not None
         await self._enqueue_turn(event, interrupt=not is_slash_command)
+
+    def _supersede_foreground(self, peer_id: str) -> None:
+        foreground = self._foreground.get(peer_id)
+        if not foreground:
+            return
+        turn, task = foreground
+        if turn.superseded or task.done():
+            return
+        turn.superseded = True
+        if not turn.operation_id and turn.batch:
+            self._debounce_batches.setdefault(peer_id, [])[:0] = turn.batch
+            if peer_id not in self._debounce_tasks:
+                self._schedule_flush(peer_id)
+        key = (peer_id, turn.native_sid)
+        if self._pending_orca.get(key) is turn and key not in self._interrupt_tasks:
+            self._start_interrupt(key, turn)
+        if not turn.stopping:
+            task.cancel()
+
+    async def _switch_model(self, peer_id, spec, *, force_new=False):
+        previous = self.store.get_active_spec(peer_id)
+        peer = self.store.peer(peer_id)
+        if not force_new and previous.key == spec.key and self._peer_lock(peer_id).locked():
+            return peer["sessions"].get(spec.key, ""), spec, False
+        self._supersede_foreground(peer_id)
+        async with self._peer_lock(peer_id):
+            old = peer["sessions"].get(self.store.get_active_spec(peer_id).key)
+            sid = peer["sessions"].get(spec.key)
+            created = force_new or not sid or not await self._session_is_alive(sid)
+            if created:
+                sid = await self._create_session(spec)
+                peer["sessions"][spec.key] = sid
+                peer["last_seen_assistant_hash"][sid] = ""
+            if force_new:
+                peer["pending_handoff_from"] = None
+            elif old and old != sid:
+                peer["pending_handoff_from"] = old
+            self.store.set_active_spec(peer_id, spec)
+            return sid, spec, created
 
     async def _enqueue_turn(self, event: InboundWeixinMessage, *, interrupt: bool = True) -> None:
         if self._stopping:
             return
         peer_id = event.chat_id
         self._debounce_batches.setdefault(peer_id, []).append(event)
-        foreground = self._foreground.get(peer_id)
-        if interrupt and foreground is not None:
-            turn, task = foreground
-            if not turn.superseded and not task.done():
-                turn.superseded = True
-                key = (peer_id, turn.native_sid)
-                if self._pending_orca.get(key) is turn:
-                    self._start_interrupt(key, turn)
-                if not turn.stopping:
-                    task.cancel()
+        if interrupt:
+            self._supersede_foreground(peer_id)
+        self._schedule_flush(peer_id)
+
+    def _schedule_flush(self, peer_id):
         existing = self._debounce_tasks.get(peer_id)
         if existing and not existing.done():
             existing.cancel()
@@ -811,7 +857,7 @@ class OrcaWeixinBridge:
             async with self._peer_lock(peer_id):
                 batch = self._debounce_batches.pop(peer_id)
                 self._debounce_tasks.pop(peer_id)
-                turn = WeixinTurn(peer_id=peer_id)
+                turn = WeixinTurn(peer_id=peer_id, batch=batch)
                 self._foreground[peer_id] = (turn, task)
                 try:
                     await self._execute_turn_batch(peer_id, batch, turn)
@@ -827,7 +873,7 @@ class OrcaWeixinBridge:
             await self.wx.set_typing(peer_id, start=True)
             try:
                 await asyncio.wait_for(stop_event.wait(), timeout=TYPING_KEEPALIVE_SECONDS)
-            except asyncio.TimeoutError:
+            except TIMEOUT_ERRORS:
                 continue
 
     def _compose_orca_envelope(
@@ -904,10 +950,6 @@ class OrcaWeixinBridge:
             if fpath in already_sent:
                 continue
             name = os.path.basename(fpath) or fpath
-            if not os.path.isfile(fpath):
-                logger.warning("Inline WX_FILE does not exist or is not a file: %s", fpath)
-                attachment_errors.append(f"⚠️ 附件不存在或不可用：{name}")
-                continue
             try:
                 await self.wx.send_file(peer_id, fpath)
                 already_sent.add(fpath)
@@ -928,7 +970,7 @@ class OrcaWeixinBridge:
 
         text = "\n\n".join(part for part in (cleaned, "\n".join(attachment_errors)) if part)
         if text and (turn is None or not turn.superseded):
-            await self.wx.send_text(peer_id, text)
+            await deliver(item_key, self.wx.send_text, peer_id, text)
         if item_key is not None:
             self._attachment_delivery.pop(item_key, None)
         return turn is None or not turn.superseded
@@ -1512,7 +1554,7 @@ class OrcaWeixinBridge:
                         # the next input can withdraw it before submitting.
                         raise RuntimeError("Orca 拒绝了本轮消息，请在 Orca 查看会话。")
                     await asyncio.sleep(TURN_POLL_SECONDS)
-        except TimeoutError as exc:
+        except TIMEOUT_ERRORS as exc:
             raise TimeoutError(
                 f"等待 Bot 回复超时（>{int(TURN_TIMEOUT_SECONDS)}s），请发送 /status 查看会话状态。"
             ) from exc
@@ -1680,15 +1722,19 @@ class OrcaWeixinBridge:
         try:
             raw = await asyncio.wait_for(reader.readline(), timeout=10.0)
             req = json.loads(raw.decode("utf-8")) if raw else {}
+            ipc.authenticate(req, self._ipc_token)
             action = str(req.get("action") or "")
             resp = await self._dispatch_ipc(action, req)
         except Exception as exc:
             resp = {"ok": False, "error": str(exc)}
-        with contextlib.suppress(Exception):
-            writer.write((json.dumps(resp, ensure_ascii=False) + "\n").encode("utf-8"))
-            await writer.drain()
+        try:
+            writer.write((json.dumps(resp, ensure_ascii=False) + "\n").encode())
+            with contextlib.suppress(OSError, *TIMEOUT_ERRORS):
+                await asyncio.wait_for(writer.drain(), 5)
+        finally:
             writer.close()
-            await writer.wait_closed()
+            with contextlib.suppress(OSError, *TIMEOUT_ERRORS):
+                await asyncio.wait_for(writer.wait_closed(), 2)
 
     def _default_peer_id(self) -> str:
         if self.wx.owner_user_id:
@@ -1719,6 +1765,7 @@ class OrcaWeixinBridge:
                 "ok": True,
                 "account_id": self.account_id,
                 "owner_user_id": self.wx.owner_user_id,
+                "has_context": bool(self.wx.token_store.get(self.account_id, peer_id)),
                 "peer_id": peer_id,
                 "active_model": spec.key,
                 "model_label": spec.label,
@@ -1747,8 +1794,7 @@ class OrcaWeixinBridge:
             spec = resolve_model_spec(str(req.get("model") or ""))
             if not spec:
                 return {"ok": False, "error": f"Unknown model: {req.get('model')}"}
-            self.store.set_active_spec(peer_id, spec)
-            sid, _, created = await self.ensure_peer_session(peer_id, force_new=bool(req.get("force_new")))
+            sid, _, created = await self._switch_model(peer_id, spec, force_new=bool(req.get("force_new")))
             return {
                 "ok": True,
                 "active_model": spec.key,
@@ -1763,35 +1809,19 @@ class OrcaWeixinBridge:
 # --- CLI Entrypoint ---
 
 
-def _setup_logging(verbose: bool = False) -> None:
-    LOGS_DIR.mkdir(parents=True, exist_ok=True)
-    level = logging.DEBUG if verbose else logging.INFO
-    logging.basicConfig(
-        level=level,
-        format="%(asctime)s %(levelname)s %(name)s: %(message)s",
-        handlers=[logging.StreamHandler(sys.stdout)],
-    )
+def _setup_logging(verbose=False):
+    maintenance.setup_logging(LOGS_DIR, verbose)
 
 
-async def _ipc_call(payload: Dict[str, Any], timeout: float = 60.0) -> Dict[str, Any]:
-    if not SOCKET_PATH.exists():
-        raise RuntimeError(f"Weixin bridge daemon is not running (missing {SOCKET_PATH})")
-    reader, writer = await asyncio.wait_for(asyncio.open_unix_connection(str(SOCKET_PATH)), timeout=5.0)
-    try:
-        writer.write((json.dumps(payload, ensure_ascii=False) + "\n").encode("utf-8"))
-        await writer.drain()
-        line = await asyncio.wait_for(reader.readline(), timeout=timeout)
-        return json.loads(line.decode("utf-8")) if line else {"ok": False, "error": "empty IPC response"}
-    finally:
-        with contextlib.suppress(Exception):
-            writer.close()
-            await writer.wait_closed()
+async def _ipc_call(payload, timeout=60.0):
+    return await ipc.call(SOCKET_PATH, payload, timeout)
 
 
 async def _run_daemon() -> int:
+    os.umask(0o077)
     cfg = SETTINGS
     if not isinstance(cfg, dict) or not cfg.get("account_id"):
-        logger.error("Missing or invalid %s (run `wx-ctl login` first)", CONFIG_PATH)
+        logger.error("Missing or invalid %s (run `orca-im setup weixin` first)", CONFIG_PATH)
         return 1
     bridge = OrcaWeixinBridge(cfg)
     stop_ev = asyncio.Event()
@@ -1800,9 +1830,12 @@ async def _run_daemon() -> int:
         with contextlib.suppress(NotImplementedError):
             loop.add_signal_handler(sig, stop_ev.set)
     await bridge.start()
+    cleanup = asyncio.create_task(maintenance.maintain(CACHE_DIR, SETTINGS.get("cache_days", 7)))
     try:
         await stop_ev.wait()
     finally:
+        cleanup.cancel()
+        await asyncio.gather(cleanup, return_exceptions=True)
         await bridge.stop()
     return 0
 

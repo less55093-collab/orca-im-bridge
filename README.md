@@ -1,14 +1,14 @@
 # Orca IM Bridge
 
-[English](README.en.md) · [智能体接入手册](AGENT_SETUP.md) · macOS · Python 3.10+ · MIT
+[English](README.en.md) · [智能体接入手册](AGENT_SETUP.md) · macOS + Windows 11 · Python 3.10+ · MIT
 
-> **非官方项目**，与腾讯、微信、QQ 和 Orca 均无隶属或背书关系。桥接进程在你的 Mac 上直连平台，无第三方桥接中转。消息仍会交给平台及你配置的 Orca 模型和工具。仅限个人合法合规使用，请自行评估平台条款、账号和数据风险。
+> **非官方项目**，与腾讯、微信、QQ 和 Orca 均无隶属或背书关系。桥接进程在你的电脑上直连平台，无第三方桥接中转。消息仍会交给平台及你配置的 Orca 模型和工具。仅限个人合法合规使用，请自行评估平台条款、账号和数据风险。
 
 ## 把这句话发给想连接的 Orca Bot
 
 > 请按 https://raw.githubusercontent.com/less55093-collab/orca-im-bridge/main/AGENT_SETUP.md 为当前 Bot 接入个人微信。
 
-在 Mac 上扫码，在手机微信确认，再从微信发一句话。Bot 会探测自己的主工作区，安装本地服务和 Skill。无需手抄 UUID、开放公网端口或另配模型密钥。接 QQ 时将末尾的“个人微信”换成“QQ 官方机器人”，准备自己的 AppID 和 AppSecret。
+在电脑上扫码，在手机微信确认，再从微信发一句话。Bot 会探测自己的主工作区，安装本地服务和 Skill。无需手抄 UUID、开放公网端口或另配模型密钥。接 QQ 时将末尾的“个人微信”换成“QQ 官方机器人”，准备自己的 AppID 和 AppSecret。
 
 **QQ 首聊有风险。** 推荐指定 `--openid`。省略时，第一个有效私聊发送者将获得 Bot 访问权。只在机器人尚未公开且仅你能发消息时使用，绑定后核对身份。切勿在聊天中粘贴 AppSecret。
 
@@ -21,19 +21,21 @@
 | 附件 | 图片、视频和文件，发送上限 100 MiB | 图文和文档，发送上限 3,700,000 字节 |
 | 限制 | 会话过期需重新扫码，主动消息可能需要先私聊 | 被动回复次数和时间有限，尽量为终答预留一次 |
 
-两条通道独立运行，均禁群聊，默认合并 1.2 秒内连发的气泡。执行中追问会请求取消旧轮次，已执行的外部操作不会撤回。桥接按 `itemId` 和 `sequence` 转发已完成的段落，结束时补发与去重。网络故障、平台限额和服务重启仍可能造成漏发或重复。
+两条通道独立运行，均禁群聊，默认合并 1.2 秒内连发的气泡。合包结束但尚未投递时，下一条消息会按顺序带上未投递的全部内容。已投递后追问会请求取消旧轮次，已执行的外部操作不会撤回。桥接按 `itemId` 和 `sequence` 转发已完成的段落，结束时补发与去重。网络故障、平台限额和服务重启仍可能造成漏发或重复。
 
 ```text
 微信 ⇄ iLink / CDN ⇄ weixin 进程 ─┐
                                  ├─ Orca CLI + RuntimeClient ⇄ Bot 专属会话
 QQ ⇄ QQ Bot Gateway ⇄ qq 进程 ───┘
                        ↑
-              本地 Unix socket ← wx-ctl / qq-ctl
+              本地 IPC (Unix / TCP) ← wx-ctl / qq-ctl
 ```
 
 ## 手动安装
 
 打开 Orca，确保目标 Bot 可用。需要 Git、Python 3.10+ 和 Orca CLI。脚本在仓库内创建 `.venv` 并以 editable 模式安装，运行期间保留目录。找不到 CLI 时将 `ORCA_CLI_COMMAND` 指向 Orca.app 内的可执行文件。以下命令在仓库根目录执行。
+
+**macOS**
 
 ```sh
 git clone https://github.com/less55093-collab/orca-im-bridge.git
@@ -43,6 +45,21 @@ export PATH="$PWD/bin:$PATH"
 orca-im discover --json
 orca-im setup weixin --open-qr --install-service --install-skill --send-test
 ```
+
+**Windows 11 · PowerShell**
+
+```powershell
+git clone https://github.com/less55093-collab/orca-im-bridge.git
+cd orca-im-bridge
+.\scripts\install_windows.ps1
+$env:Path = "$PWD\bin;$env:Path"
+orca-im.cmd discover --json
+orca-im.cmd setup weixin --open-qr --install-service --install-skill --send-test
+```
+
+Windows 请在用户图形桌面运行，默认使用当前用户的普通权限登录任务。下文命令也可用 `orca-im.cmd`。多 Bot 时把参数放在子命令与通道之后，例如 `discover --bot 'Demo'`、`setup weixin --bot 'Demo'`、`service status qq --bot 'Demo'` 或 `qq status --bot 'Demo'`。
+
+弹窗后手机扫码确认。Agent 应保持命令运行至少 10 分钟，中断后重跑同一条命令，已匹配的本地凭据会复用。首次登录可能尚无上下文，此时 `--send-test` 提示先发 `/status`，安装仍成功，测试消息尚未发出。手机发完后再用 `orca-im weixin send --text '你好'`。预览或重定向默认隐藏链接和 ASCII 码，仅在私密终端才可显式加 `--print-link`。
 
 多 Bot 环境无法定位时，在 discover、setup、service 或通道命令后加 `--bot '名称'`。微信也可用 `--qr-out /私有目录/login.png` 自选位置；默认写在数据目录 `state/login-qr.png`。二维码与链接只应在本地展示，确认后可删除 PNG。
 
@@ -77,9 +94,9 @@ orca-im qq clear
 orca-im service status weixin
 ```
 
-- 两端均支持 `run`（前台运行，先停守护服务）、`status`、`send`、`model`、`compact`、`clear`。`--file` 可重复。微信报 `-14` 时执行 `orca-im weixin login --open-qr`，然后重启服务。
-- `orca-im service <install|start|stop|restart|status|uninstall> <weixin|qq>` 管理当前用户的 LaunchAgent。标签为 `com.orca.<bot-slug>.im-bridge.<channel>`。卸载只移除服务，数据与 Skill 保留。
-- `setup` 支持 `--owner`（显示名）、`--data-dir`（独立空目录）、`--install-service` 和 `--install-skill`。`--send-test` 需运行中的微信服务。默认目录为 `<bot_home>/im-bridge/<channel>/`。自定义目录时 service 也传 `--data-dir`，通道命令传 `--config /绝对路径/config.json` 或调用目录中的 `wx-ctl`、`qq-ctl`。查看 `logs/` 排障。
+- 两端均支持 `run`（前台运行，先停守护服务）、`status`、`send`、`model`、`compact`、`clear`。`--file` 可重复。微信报 `-14` 时先停止服务，执行 `orca-im weixin login --open-qr`，然后重启服务。
+- `orca-im service <install|start|stop|restart|status|uninstall> <weixin|qq>` 管理当前用户的 LaunchAgent / Windows Task Scheduler。标签为 `com.orca.<bot-slug>.im-bridge.<channel>`。卸载只移除服务，数据与 Skill 保留。
+- `setup` 支持 `--owner`（显示名）、`--data-dir`（独立空目录）、`--install-service` 和 `--install-skill`。`--send-test` 需运行中的微信服务。默认目录为 `<base>/orca-im-bridge/<bot-slug>/<channel>/`。自定义目录时 service 也传 `--data-dir`，通道命令传 `--config /绝对路径/config.json` 或调用目录中的 `wx-ctl`、`qq-ctl`。查看 `logs/` 排障。
 - 自动回复可带 `[WX_FILE:/绝对路径]` 或 `[QQ_FILE:/绝对路径]`。只发送主人明确要求的文件。转发标签会触发本机读取，切勿把不可信输入视为授权。
 
 ## 配置、边界与验证
@@ -95,9 +112,16 @@ orca-im service status weixin
 }
 ```
 
-进程可用 `ORCA_IM_CONFIG`、`ORCA_IM_OWNER_NAME`、`ORCA_IM_DEFAULT_AGENT`、`ORCA_IM_DEFAULT_MODEL` 和 `ORCA_IM_ORCA_BIN` 覆盖设置。LaunchAgent 不继承终端的临时变量。原生投递依赖 Orca 应用内置客户端，升级后若接口变化请重新验证。
+进程可用 `ORCA_IM_CONFIG`、`ORCA_IM_OWNER_NAME`、`ORCA_IM_DEFAULT_AGENT`、`ORCA_IM_DEFAULT_MODEL` 和 `ORCA_IM_ORCA_BIN` 覆盖设置。LaunchAgent / Windows Task Scheduler 不继承终端的临时变量。原生投递依赖 Orca 应用内置客户端，升级后若接口变化请重新验证。
 
-数据目录和 state 为 0700，配置和凭据为 0600，均为本机明文。附件拒绝符号链接、多硬链接、state、.ssh、bot.json 和 config.json 等敏感路径。过滤无法覆盖所有秘密，请使用最低权限账户，保护缓存、日志和备份。授权私聊等同于允许对方调用 Bot 的工具。两个通道各自绑定，请勿共用数据目录或让多个进程轮询同一账号。
+macOS 数据目录和 state 为 0700，配置和凭据为 0600，均为本机明文。附件拒绝符号链接、多硬链接、桥接 state、.ssh、Orca bot.json 和桥接 config.json 等敏感路径。过滤无法覆盖所有秘密，请使用最低权限账户，保护缓存、日志和备份。授权私聊等同于允许对方调用 Bot 的工具。两个通道各自绑定，请勿共用数据目录或让多个进程轮询同一账号。
+
+### 平台与运维
+
+- `<base>` 在 macOS 为 `~/Library/Application Support`，Windows 为 `%LOCALAPPDATA%`，Linux 前台模式为 `~/.local/share`。旧目录不会自动迁移，升级先停旧服务，使用 `--data-dir` 指定旧目录，通道命令用 `--config`。Windows 私有 ACL 保护数据和令牌，控制端口随机且仅绑定本机 127.0.0.1，快捷命令为 `wx-ctl.cmd`、`qq-ctl.cmd`。macOS 用私有 Unix socket。
+- `run --verbose` 开启诊断。`send --to ID` 仍只能发给主人。QQ 的 status、model、compact、clear 也支持 `--to`。`qq logs [--error] [--follow] [--lines N]` 查看轮转日志，每份 2 MiB，保留 3 份备份。每天清理过期下载，`cache_days` 默认 7 天。`allow_fake_ip` 默认 false，仅在可信本地 DNS 代理确实需要 QQ CDN 合成地址时开启。
+- `ORCA_IM_APP_ID`、`ORCA_IM_APP_SECRET` 为 QQ 接入提供默认值。`ORCA_IM_PYTHON` 选择安装解释器，`ORCA_IM_VENV` 选择安装脚本与包装器使用的环境。Bot 更换 Agent 后需停服务重跑 setup，或更新 `default_agent` 后重启。模型沿用所选 Agent 的默认值。
+- Windows 测试命令的解释器换成 `.venv\Scripts\python.exe`。
 
 ```sh
 .venv/bin/python -m unittest discover -s tests -v

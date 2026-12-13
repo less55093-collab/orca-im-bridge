@@ -6,11 +6,31 @@ import os
 import re
 import shutil
 import subprocess
+import sys
 from pathlib import Path
 
 
 def discover(bot=None, cwd=None):
-    binary = shutil.which(os.getenv("ORCA_CLI_COMMAND") or "orca")
+    binary = next(
+        (
+            found
+            for cmd in [os.getenv("ORCA_IM_ORCA_BIN"), os.getenv("ORCA_CLI_COMMAND"), "orca"]
+            if cmd and (found := shutil.which(cmd))
+        ),
+        None,
+    )
+    if not binary and sys.platform == "win32":
+        for root in [
+            Path(os.getenv("LOCALAPPDATA", Path.home() / "AppData/Local")) / "Programs",
+            Path(os.getenv("ProgramFiles", "C:/Program Files")),
+        ]:
+            for name in ["orca.exe", "orca.cmd"]:
+                candidate = root / "Orca/resources/bin" / name
+                if candidate.is_file():
+                    binary = str(candidate)
+                    break
+            if binary:
+                break
     if not binary:
         for root in (Path("/Applications"), Path.home() / "Applications"):
             binary = shutil.which(str(root / "Orca.app/Contents/Resources/bin/orca"))
@@ -24,14 +44,17 @@ def discover(bot=None, cwd=None):
         return json.loads(raw)["result"]
 
     bots = query("bot", "list")["bots"]
-    trees = query("worktree", "ps")["worktrees"]
+    result = query("worktree", "ps", "--limit", "500")
+    if result.get("truncated"):
+        raise ValueError("Orca worktree list truncated at 500; cannot verify Bot home")
+    trees = result["worktrees"]
     local = (cwd or Path.cwd()) / "bot.json"
     if bot:
         matches = [b for b in bots if b["name"].casefold() == bot.casefold()]
     else:
         matches = [b for b in bots if b.get("self")]
         if not matches and local.is_file():
-            info = json.loads(local.read_text())
+            info = json.loads(local.read_bytes())
             matches = [
                 b
                 for b in bots

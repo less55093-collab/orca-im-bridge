@@ -9,6 +9,10 @@ if [ "$(uname -s)" != "Darwin" ]; then
 fi
 
 find_orca_cli() {
+  if [ -n "${ORCA_IM_ORCA_BIN:-}" ] && [ -x "$ORCA_IM_ORCA_BIN" ]; then
+    printf '%s\n' "$ORCA_IM_ORCA_BIN"
+    return 0
+  fi
   if [ -n "${ORCA_CLI_COMMAND:-}" ] && [ -x "$ORCA_CLI_COMMAND" ]; then
     printf '%s\n' "$ORCA_CLI_COMMAND"
     return 0

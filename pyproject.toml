@@ -1,13 +1,14 @@
 [build-system]
-requires = ["setuptools>=68.0"]
+requires = ["setuptools>=77.0.3"]
 build-backend = "setuptools.build_meta"
 
 [project]
 name = "orca-im-bridge"
 version = "0.1.0"
-description = "Dual-channel WeChat (iLink) & QQ Bot bridge for Orca IDE agents on macOS"
+description = "Dual-channel WeChat (iLink) & QQ Bot bridge for Orca IDE agents on macOS and Windows"
 readme = "README.md"
-license = { file = "LICENSE" }
+license = "MIT"
+license-files = ["LICENSE"]
 requires-python = ">=3.10"
 authors = [
   { name = "vuwl" }
@@ -17,7 +18,7 @@ classifiers = [
   "Development Status :: 4 - Beta",
   "Environment :: Console",
   "Environment :: MacOS X",
-  "License :: OSI Approved :: MIT License",
+  "Operating System :: Microsoft :: Windows",
   "Operating System :: MacOS :: MacOS X",
   "Programming Language :: Python :: 3",
   "Programming Language :: Python :: 3.10",
@@ -27,7 +28,7 @@ classifiers = [
 ]
 dependencies = [
   "async-timeout>=4.0.3; python_version < '3.11'",
-  "aiohttp>=3.10.0",
+  "aiohttp>=3.12.0",
   "certifi>=2024.0.0",
   "cryptography>=42.0.0",
   "pillow>=10.0.0",

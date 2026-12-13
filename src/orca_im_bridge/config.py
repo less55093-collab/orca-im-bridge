@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 import os
 import re
@@ -10,10 +11,13 @@ import tempfile
 from dataclasses import dataclass
 from pathlib import Path
 
+from .privacy import check, linked, restrict
+
+TIMEOUT_ERRORS = (asyncio.TimeoutError, TimeoutError)
+
 try:
     from asyncio import timeout as deadline  # noqa: F401
 except ImportError:  # Python 3.10
-    import asyncio
     from contextlib import asynccontextmanager
 
     from async_timeout import timeout
@@ -64,6 +68,8 @@ def model_map(cfg):
     specs = [ModelSpec("default", cfg["default_agent"], label="Bot default")]
     for row in cfg.get("models", [{"key": a, "agent": a} for a in ("claude", "codex", "gemini")]):
         key = row["key"]
+        if row.get("effort") and not row.get("model"):
+            raise ValueError("effort requires model")
         specs.append(
             ModelSpec(
                 key,
@@ -90,15 +96,14 @@ def model_map(cfg):
 def private_dir(path):
     path.mkdir(parents=True, exist_ok=True, mode=0o700)
     info = path.lstat()
-    if info.st_uid != os.getuid() or not stat.S_ISDIR(info.st_mode):
-        raise ValueError("Expected an owned private directory")
-    path.chmod(0o700)
-    if stat.S_IMODE(path.stat().st_mode) != 0o700:
-        raise ValueError("Cannot secure directory")
+    if linked(info) or not stat.S_ISDIR(info.st_mode) or (os.name != "nt" and info.st_uid != os.getuid()):
+        raise ValueError("Expected owned private directory")
+    restrict(path, 0o700)
 
 
 def prepare(root):
-    if root in {Path.home(), Path("/"), Path.cwd()}:
+    root = root.resolve()
+    if root == root.parent or root == Path.home().resolve():
         raise ValueError("Choose a dedicated data directory")
     for child in ("", "state", "logs", "cache", "outbox"):
         private_dir(root / child)
@@ -111,9 +116,7 @@ def atomic(path, data, mode=0o600):
             out.write(data)
             out.flush()
             os.fsync(out.fileno())
-        os.chmod(name, mode)
-        if stat.S_IMODE(os.stat(name).st_mode) != mode:
-            raise ValueError("Cannot secure file")
+        restrict(Path(name), mode)
         os.replace(name, path)
     finally:
         Path(name).unlink(missing_ok=True)
@@ -126,12 +129,15 @@ def save(path, cfg):
 
 def load(path, channel, *, env=True):
     for target, mode, kind in [(path.parent, 0o700, stat.S_ISDIR), (path, 0o600, stat.S_ISREG)]:
-        info = target.lstat()
-        if not kind(info.st_mode) or info.st_uid != os.getuid() or stat.S_IMODE(info.st_mode) != mode:
-            raise ValueError("Unsafe configuration permissions (expected directory 0700 and file 0600)")
-    cfg = json.loads(path.read_text())
-    if cfg["channel"] != channel or path.name != "config.json" or Path(cfg["data_dir"]) != path.parent:
+        check(target.lstat(), mode, kind)
+    cfg = json.loads(path.read_bytes())
+    if (
+        cfg["channel"] != channel
+        or path.name != "config.json"
+        or Path(cfg["data_dir"]).resolve() != path.parent.resolve()
+    ):
         raise ValueError("Configuration path/channel mismatch")
+    cfg["data_dir"] = str(path.parent.resolve())
     if env:
         for key in ("owner_name", "default_agent", "default_model", "orca_bin"):
             if value := os.getenv("ORCA_IM_" + key.upper()):

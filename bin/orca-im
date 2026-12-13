@@ -6,4 +6,4 @@ if [ ! -x "$venv/bin/python3" ]; then
     echo "Run scripts/install_macos.sh first." >&2
     exit 1
 fi
-exec "$venv/bin/python3" -B -m orca_im_bridge "$@"
+exec "$venv/bin/python3" -I -B -m orca_im_bridge "$@"

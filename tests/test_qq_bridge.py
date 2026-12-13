@@ -1,6 +1,7 @@
 import asyncio
 import contextlib
 import json
+import os
 import subprocess
 import sys
 import tempfile
@@ -211,10 +212,10 @@ class OrcaStub:
 
 class BridgeTests(unittest.IsolatedAsyncioTestCase):
     def setUp(self):
-        temp = tempfile.TemporaryDirectory(prefix="nqqb-", dir="/tmp")
+        temp = tempfile.TemporaryDirectory(prefix="nqqb-", dir=None if os.name == "nt" else "/tmp")
         self.addCleanup(temp.cleanup)
         self.root = Path(temp.name)
-        self.socket = self.root / "bridge.sock"
+        self.socket = bridge.ipc.endpoint(self.root)
         self.state = self.root / "sessions.json"
         self.orca = OrcaStub()
         values = {
@@ -249,6 +250,8 @@ class BridgeTests(unittest.IsolatedAsyncioTestCase):
 
     async def send(self, text, msg_id="in", media=()):
         await self.bridge.on_qq_message(self.event(text, msg_id, media))
+        if text.startswith("/"):
+            await asyncio.sleep(0)
 
     async def wait(self, check):
         async with bridge.deadline(1):
@@ -289,8 +292,9 @@ class BridgeTests(unittest.IsolatedAsyncioTestCase):
                 if name == "cli" and args[:2] == ("chat", "rename")
             )
         )
-        self.assertEqual(self.state.stat().st_mode & 0o777, 0o600)
-        self.assertNotIn("client_secret", self.state.read_text())
+        if os.name != "nt":
+            self.assertEqual(self.state.stat().st_mode & 0o777, 0o600)
+        self.assertNotIn("client_secret", self.state.read_text(encoding="utf-8"))
 
     async def test_real_debounce_window_combines_text_and_attachment(self):
         self.assertEqual(REAL_DEBOUNCE_SECONDS, 1.2)
@@ -307,7 +311,7 @@ class BridgeTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("first\n\nsecond", text)
         self.assertIn(str(self.root / "in.png"), text)
 
-    async def test_1_2_3_waiter_cancel_preserves_old_stop_and_only_third_sends(self):
+    async def test_1_2_3_waiter_cancel_preserves_old_stop_and_merges_second_and_third(self):
         old_admitted = asyncio.Event()
         old_send_receipt = asyncio.Event()
         stop_entered = asyncio.Event()
@@ -352,7 +356,7 @@ class BridgeTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(self.native_calls("agentSession.cancel")), 1)
         self.assertEqual(len(self.native_calls("agentSession.send")), 2)
         self.assertTrue(
-            self.native_calls("agentSession.send")[-1]["body"]["blocks"][0]["text"].endswith("three")
+            self.native_calls("agentSession.send")[-1]["body"]["blocks"][0]["text"].endswith("two\n\nthree")
         )
         self.assertFalse(self.bridge._pending_orca)
         self.assertFalse(self.bridge._active_turns)
@@ -533,10 +537,12 @@ class BridgeTests(unittest.IsolatedAsyncioTestCase):
         peer["sessions"]["default"] = "old-chat"
         with patch.object(bridge, "run_orca_json", cli):
             await self.send("/status")
+            await self.idle()
             self.assertIn("missing", self.texts()[-1])
             self.assertEqual(peer["sessions"]["default"], "old-chat")
             ShowError.code = "runtime_unavailable"
             await self.send("/status")
+            await self.idle()
             self.assertIn("指令执行失败", self.texts()[-1])
             with self.assertRaises(RuntimeError):
                 await self.bridge.ensure_peer_session(PEER)
@@ -690,8 +696,9 @@ class BridgeTests(unittest.IsolatedAsyncioTestCase):
         await self.bridge.start()
         info = self.socket.stat()
         print(f"test socket stat: {info.st_mode & 0o777:o}, live Unix socket")
-        self.assertEqual(info.st_mode & 0o777, 0o600)
-        self.assertTrue(self.socket.is_socket())
+        if os.name != "nt":
+            self.assertEqual(info.st_mode & 0o777, 0o600)
+        self.assertTrue(self.socket.is_file() if os.name == "nt" else self.socket.is_socket())
         sibling = bridge.OrcaQQBridge(CONFIG)
         with self.assertRaisesRegex(RuntimeError, "already running"):
             await sibling.start()
@@ -704,11 +711,15 @@ class BridgeTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_ipc_rejects_loose_permissions_and_malformed_json(self):
         await self.bridge.start()
-        self.socket.chmod(0o666)
-        with self.assertRaisesRegex(ValueError, "unsafe"):
-            await bridge._ipc_call({"action": "status"})
-        self.socket.chmod(0o600)
-        reader, writer = await asyncio.open_unix_connection(str(self.socket))
+        if os.name == "nt":
+            ep = json.loads(self.socket.read_bytes())
+            reader, writer = await asyncio.open_connection(ep["host"], ep["port"])
+        else:
+            self.socket.chmod(0o666)
+            with self.assertRaisesRegex(ValueError, "unsafe"):
+                await bridge._ipc_call({"action": "status"})
+            self.socket.chmod(0o600)
+            reader, writer = await asyncio.open_unix_connection(str(self.socket))
         try:
             writer.write(b"{bad}\n")
             await writer.drain()
@@ -1049,7 +1060,7 @@ class StreamingDeliveryTests(unittest.IsolatedAsyncioTestCase):
         page["latestTurn"] = {"itemId": "w2", "turn": page["items"][-1]["body"]}
         await self.bridge._check_watcher_peer(PEER, peer)
         self.assertEqual(self.texts(), ["进行中"])
-        persisted = json.loads(self.state.read_text())["peers"][PEER]
+        persisted = json.loads(self.state.read_text(encoding="utf-8"))["peers"][PEER]
         self.assertEqual(persisted["delivered_assistant_item_ids"]["logical"], ["old", "live"])
 
     async def test_clear_keys_state_by_logical_sid_and_reads_only_successor_native(self):
@@ -1398,7 +1409,7 @@ class StreamingDeliveryTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(peer["abandoned_assistant_item_ids"]["logical"], ["bad"])
         self.assertEqual(peer["delivered_assistant_item_ids"]["logical"], ["good"])
         self.assertNotIn(("logical", "bad"), self.bridge._async_retry)
-        persisted = json.loads(self.state.read_text())["peers"][PEER]
+        persisted = json.loads(self.state.read_text(encoding="utf-8"))["peers"][PEER]
         self.assertEqual(persisted["abandoned_assistant_item_ids"]["logical"], ["bad"])
         calls = self.bridge.qq.send_text.await_count
         await self.bridge._check_watcher_peer(PEER, peer)

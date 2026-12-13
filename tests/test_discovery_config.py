@@ -32,7 +32,7 @@ class Setup(unittest.TestCase):
             worktree_id="folder:demo",
             orca_bin="/bin/orca",
         )
-        self.root = self.home / "im-bridge" / "qq"
+        self.root = self.home / "data" / "qq"
         self.path = self.root / "config.json"
 
     def test_select_home(self):
@@ -75,14 +75,28 @@ class Setup(unittest.TestCase):
             patch.object(cli, "discover", return_value=self.info),
             patch.dict(os.environ, {"DEMO_SECRET": "s" * 32}),
         ):
-            cli.dispatch(["setup", "qq", "--app-id", "12345", "--app-secret-env", "DEMO_SECRET", *args])
+            cli.dispatch(
+                [
+                    "setup",
+                    "qq",
+                    "--data-dir",
+                    str(self.root),
+                    "--app-id",
+                    "12345",
+                    "--app-secret-env",
+                    "DEMO_SECRET",
+                    *args,
+                ]
+            )
         return config.load(self.path, "qq")
 
     def test_config_controller_and_skill(self):
         peer = "A" * 32
         cfg = self.setup_qq("--openid", peer, "--install-skill")
-        self.assertEqual(self.path.stat().st_mode & 0o777, 0o600)
-        self.assertEqual((self.root / "state").stat().st_mode & 0o777, 0o700)
+        if os.name != "nt":
+            self.assertEqual(self.path.stat().st_mode & 0o777, 0o600)
+        if os.name != "nt":
+            self.assertEqual((self.root / "state").stat().st_mode & 0o777, 0o700)
         self.assertFalse(cfg["auto_bind_first_dm"])
         self.assertEqual(self.setup_qq()["allowed_openid"], peer)
         with self.assertRaises(ValueError):
@@ -95,11 +109,15 @@ class Setup(unittest.TestCase):
         self.assertNotIn(cfg["client_secret"], str(pl))
         skill = skill_installer.install_skill(cfg)
         for part in ["Demo", pl["Label"], "qq-ctl"]:
-            self.assertIn(part, skill.read_text())
+            self.assertIn(part, skill.read_text(encoding="utf-8"))
         skill.write_text("custom")
         with self.assertRaises(ValueError):
             skill_installer.install_skill(cfg)
-        self.assertIn("Bot default", subprocess.check_output([str(self.root / "qq-ctl"), "model"], text=True))
+        self.assertIn(
+            "Bot default", subprocess.check_output([str(skill_installer.controller(cfg)), "model"], text=True)
+        )
+        if os.name == "nt":
+            return
         self.path.chmod(0o644)
         with self.assertRaises(ValueError):
             config.load(self.path, "qq")
@@ -130,12 +148,13 @@ class Setup(unittest.TestCase):
         self.assertFalse(saved["auto_bind_first_dm"])
         self.assertEqual(saved["allowed_openid"], peer)
         self.assertFalse(client(saved).allowed("B" * 32))
-        self.assertEqual(self.path.stat().st_mode & 0o777, 0o600)
+        if os.name != "nt":
+            self.assertEqual(self.path.stat().st_mode & 0o777, 0o600)
 
     def test_protected_paths(self):
         state = self.home / "state"
         state.mkdir()
-        for sub in ("state/key", ".ssh/id", "config.json", ".orca/bots/test/bot.json", "STATE/account"):
+        for sub in ("state/key", ".ssh/id", "config.json", ".orca/bots/test/bot.json", "state/account"):
             p = self.home / sub
             p.parent.mkdir(parents=True, exist_ok=True)
             p.write_bytes(b"data")
@@ -146,13 +165,16 @@ class Setup(unittest.TestCase):
         cfg = self.setup_qq()
         with (
             patch.object(Path, "home", return_value=self.home),
+            patch.object(os, "getuid", return_value=501, create=True),
             patch.object(launchd.sys, "platform", "darwin"),
             patch.object(subprocess, "run") as run,
         ):
             run.return_value.returncode = 1
             launchd.service("install", cfg)
             self.assertEqual(run.call_args.args[0][1], "bootstrap")
-            run.return_value.returncode = 0
+            run.side_effect = lambda args, **kwargs: subprocess.CompletedProcess(
+                args, 1 if args[1] == "print" and kwargs.get("capture_output") else 0
+            )
             for action in ["status", "start", "restart", "stop", "uninstall"]:
                 launchd.service(action, cfg)
             self.assertFalse(list(self.home.rglob("*.plist")))
@@ -163,7 +185,7 @@ class Setup(unittest.TestCase):
             {"status": "scaned_but_redirect", "redirect_host": "region.weixin.qq.com"},
             {"status": "confirmed", "ilink_bot_id": "demo", "bot_token": "secret", "ilink_user_id": "owner"},
         ]
-        root = self.home / "im-bridge/weixin"
+        root = self.home / "data/weixin"
         with (
             patch.object(cli, "discover", return_value=self.info),
             patch.object(ilink, "_api_get", side_effect=responses) as get,
@@ -172,7 +194,7 @@ class Setup(unittest.TestCase):
             patch.object(ilink.subprocess, "run") as open_png,
             contextlib.redirect_stdout(io.StringIO()),
         ):
-            cli.dispatch(["setup", "weixin", "--open-qr"])
+            cli.dispatch(["setup", "weixin", "--data-dir", str(root), "--open-qr"])
         self.assertEqual(get.call_args.kwargs["base_url"], "https://region.weixin.qq.com")
         png = root / "state/login-qr.png"
         self.assertEqual(open_png.call_args.args[0][-1], str(png))
@@ -180,7 +202,8 @@ class Setup(unittest.TestCase):
             self.assertGreater(image.width, 500)
             image.verify()
         for path in (png, root / "state/weixin/accounts/demo.json", root / "config.json"):
-            self.assertEqual(path.stat().st_mode & 0o777, 0o600)
+            if os.name != "nt":
+                self.assertEqual(path.stat().st_mode & 0o777, 0o600)
         cfg = config.load(root / "config.json", "weixin")
         self.assertNotIn("token", cfg)
         client = ilink.WeixinILinkClient(

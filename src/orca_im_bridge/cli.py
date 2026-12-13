@@ -2,32 +2,95 @@
 
 import argparse
 import asyncio
-import fcntl
 import getpass
 import json
 import os
+import stat
 import subprocess
 import sys
 from pathlib import Path
 
 from . import __version__
-from .config import load, prepare, private_dir, save
+from .config import TIMEOUT_ERRORS, atomic, load, prepare, private_dir, save
 from .discovery import discover
-from .launchd import service
-from .skill_installer import install_controller, install_skill
+from .filelock import FileLock
+from .privacy import linked, windows_owned
+from .service import preflight, service
+from .skill_installer import check_skill, install_controller, install_skill
 
 CHANNELS = ("weixin", "qq")
 
 
 def location(info, channel, directory):
-    return (
-        Path(directory).expanduser().absolute()
-        if directory
-        else Path(info["bot_home"]) / "im-bridge" / channel
-    )
+    if directory:
+        path = Path(directory).expanduser()
+        if path.is_symlink():
+            raise ValueError("Refusing linked data directory")
+        return path.resolve()
+    if sys.platform == "darwin":
+        base = Path.home() / "Library/Application Support"
+    elif sys.platform == "win32":
+        base = Path(os.getenv("LOCALAPPDATA", Path.home() / "AppData/Local"))
+    else:
+        base = Path.home() / ".local/share"
+    return (base / "orca-im-bridge" / info["bot_slug"] / channel).resolve()
+
+
+def secret_file(path):
+    path = path.expanduser()
+    before = path.lstat()
+    if linked(before) or not stat.S_ISREG(before.st_mode) or (os.name == "nt" and not windows_owned(path)):
+        raise ValueError("Use a regular private AppSecret file")
+    fd = os.open(path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0))
+    with os.fdopen(fd, encoding="utf-8-sig") as stream:
+        info = os.fstat(fd)
+        if not os.path.samestat(before, info) or (
+            os.name != "nt" and (info.st_uid != os.getuid() or info.st_mode & 0o077)
+        ):
+            raise ValueError("AppSecret must be an owned file with permissions 0600")
+        return stream.read(1024)
+
+
+def resumable(root):
+    if not root.exists():
+        return True
+    dirs = {"state", "state/weixin", "state/weixin/accounts", "cache", "logs", "outbox"}
+    files = {".orca-im-bridge-init", "state/login-qr.png", "state/bridge.lock"}
+    for path in root.rglob("*"):
+        name = path.relative_to(root).as_posix()
+        if linked(path.lstat()) or not (
+            (path.is_dir() and name in dirs)
+            or (
+                path.is_file()
+                and (
+                    name in files
+                    or (
+                        path.parent == root / "state/weixin/accounts"
+                        and path.suffix == ".json"
+                        and (root / ".orca-im-bridge-init").exists()
+                    )
+                )
+            )
+        ):
+            return False
+    return True
+
+
+def reusable(cfg):
+    account = cfg.get("account_id")
+    if not account or not cfg.get("owner_user_id") or Path(account).name != account:
+        return False
+    path = Path(cfg["data_dir"]) / "state/weixin/accounts" / (account + ".json")
+    if not path.is_file() or path.is_symlink():
+        return False
+    stored = json.loads(path.read_bytes())
+    return bool(stored.get("token") and stored.get("user_id") == cfg["owner_user_id"])
 
 
 def qr_options(parser):
+    parser.add_argument(
+        "--print-link", action="store_true", help="Expose QR link and ASCII in terminal output"
+    )
     parser.add_argument("--qr-out", type=Path)
     parser.add_argument("--open-qr", action="store_true")
 
@@ -45,6 +108,7 @@ def login(cfg, args):
             state / "weixin/accounts",
             qr_out=png,
             open_qr=args.open_qr,
+            print_link=args.print_link,
             expected_owner=cfg.get("owner_user_id"),
         )
     )
@@ -70,7 +134,7 @@ def qq_setup(cfg, args):
     if args.app_secret_env:
         secret = os.getenv(args.app_secret_env, "")
     elif args.app_secret_file:
-        secret = args.app_secret_file.expanduser().read_text()
+        secret = secret_file(args.app_secret_file)
     elif args.prompt_secret:
         if not sys.stdin.isatty():
             raise ValueError("--prompt-secret requires a terminal")
@@ -105,18 +169,28 @@ async def send_test(cfg):
     bridge.configure(cfg)
     for _ in range(60):
         try:
-            if bridge.SOCKET_PATH.exists() and (await bridge._ipc_call({"action": "status"}, timeout=2)).get(
-                "ok"
-            ):
+            status = await bridge._ipc_call({"action": "status"}, timeout=2)
+            if status.get("ok"):
                 break
-        except (OSError, RuntimeError, TimeoutError):
+        except (OSError, RuntimeError, *TIMEOUT_ERRORS):
             pass
         await asyncio.sleep(0.5)
     else:
         raise RuntimeError("Service unavailable. Start the daemon before --send-test")
+    hint = "服务已就绪，请先在微信给机器人发送 /status 建立上下文，之后可用 wx-ctl send 主动推送。"
+    if status.get("has_context") is False:
+        print(hint)
+        return
     result = await bridge._ipc_call({"action": "send", "text": "✅ 已成功接入 Orca Bot"})
     if not result.get("ok"):
-        raise RuntimeError("Test delivery failed. Send a DM first, then retry via wx-ctl send")
+        error = str(result.get("error", "unknown delivery error"))
+        if any(
+            word in error.lower()
+            for word in ("context_token", "prepare failed", "message bot first", "ret=-2")
+        ):
+            print(error, hint)
+            return
+        raise RuntimeError(f"Test delivery failed: {error}")
     print("Test message sent")
 
 
@@ -124,7 +198,7 @@ def setup(args):
     info = discover(args.bot)
     root = location(info, args.channel, args.data_dir)
     path = root / "config.json"
-    if not path.exists() and root.exists() and any(root.iterdir()):
+    if root == Path(info["bot_home"]).resolve() or (not path.exists() and not resumable(root)):
         raise ValueError("Use a dedicated empty data directory")
     cfg = load(path, args.channel, env=False) if path.exists() else {}
     if cfg and cfg["bot_home"] != info["bot_home"]:
@@ -140,26 +214,35 @@ def setup(args):
     cfg.setdefault("default_model", "default")
     cfg.setdefault("models", [{"key": a, "agent": a} for a in ("claude", "codex", "gemini")])
     if args.channel == "qq":
+        cfg.setdefault("allow_fake_ip", False)
         qq_setup(cfg, args)
+    if args.install_skill:
+        check_skill(cfg)
+    if args.install_service:
+        preflight(cfg)
+    if (
+        args.channel == "weixin"
+        and args.qr_out
+        and (args.qr_out.suffix.lower() != ".png" or args.qr_out.expanduser().is_symlink())
+    ):
+        raise ValueError("Use a regular .png path")
     prepare(root)
-    if args.channel == "weixin":
-        login(cfg, args)
-    else:
-        # Serialize setup against the gateway's first-sender binding. A live
-        # daemon owns this lock until it has stopped processing messages.
-        fd = os.open(root / "state/bridge.lock", os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600)
-        try:
-            try:
-                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-            except BlockingIOError:
-                raise RuntimeError("Stop the QQ service before changing its configuration") from None
-            if path.exists():
-                latest = load(path, "qq", env=False)
-                if latest.get("allowed_openid") and latest["allowed_openid"] != cfg["allowed_openid"]:
-                    raise ValueError("QQ owner changed during setup. Retry")
+    marker = root / ".orca-im-bridge-init"
+    with FileLock(root / "state/bridge.lock"):
+        if path.exists():
+            latest = load(path, args.channel, env=False)
+            if any(
+                latest.get(k) and latest[k] != cfg.get(k)
+                for k in ("allowed_openid", "owner_user_id", "app_id", "bot_home")
+            ):
+                raise ValueError("Binding changed during setup. Retry")
+        else:
+            atomic(marker, b"1")
+        if args.channel == "weixin" and not reusable(cfg):
+            login(cfg, args)
+        else:
             save(path, cfg)
-        finally:
-            os.close(fd)
+        marker.unlink(missing_ok=True)
     print("Controller:", install_controller(cfg))
     if args.install_skill:
         print("Skill:", install_skill(cfg))
@@ -176,7 +259,7 @@ def channel_main(channel, argv):
     else:
         from .weixin import bridge
     options = argparse.ArgumentParser(add_help=False, allow_abbrev=False)
-    options.add_argument("--config", type=Path, default=os.getenv("ORCA_IM_CONFIG"))
+    options.add_argument("--config", type=Path, default=os.getenv("ORCA_IM_CONFIG") or None)
     options.add_argument("--bot")
     opts, rest = options.parse_known_args(argv)
     is_login = channel == "weixin" and rest[:1] == ["login"]
@@ -187,21 +270,28 @@ def channel_main(channel, argv):
     elif not rest or "-h" in rest or "--help" in rest:
         print(
             "Options: --config PATH | --bot NAME"
-            + ("; also: login [--open-qr] [--qr-out PNG]" if channel == "weixin" else "")
+            + ("; also: login [--open-qr] [--qr-out PNG] [--print-link]" if channel == "weixin" else "")
         )
         return bridge.main(rest or ["--help"])
     path = (
-        opts.config.expanduser().absolute()
+        Path(os.path.abspath(opts.config.expanduser()))
         if opts.config
         else location(discover(opts.bot), channel, None) / "config.json"
     )
+    if is_login and not path.exists():
+        raise ValueError("No configuration. Run orca-im setup weixin first")
     cfg = load(path, channel, env=not is_login)
     if is_login:
-        login(cfg, args)
+        with FileLock(path.parent / "state/bridge.lock"):
+            login(cfg, args)
         print("Restart the service to load the new account token.")
         return 0
     if rest[0] == "run":
         prepare(path.parent)
+        if channel == "weixin":
+            with FileLock(path.parent / "state/bridge.lock"):
+                bridge.configure(load(path, channel))
+                return bridge.main(rest)
     bridge.configure(cfg)
     return bridge.main(rest)
 
@@ -215,7 +305,7 @@ def dispatch(argv):
     probe = sub.add_parser("discover", help="Identify the current Orca Bot and home workspace")
     probe.add_argument("--bot")
     probe.add_argument("--json", action="store_true")
-    services = sub.add_parser("service", help="Manage a user LaunchAgent")
+    services = sub.add_parser("service", help="Manage the user service")
     services.add_argument("action", choices=("install", "start", "stop", "restart", "status", "uninstall"))
     services.add_argument("channel", choices=CHANNELS)
     services.add_argument("--bot")
@@ -261,9 +351,29 @@ def dispatch(argv):
 
 
 def main(argv=None):
+    if os.name == "nt":
+        for stream in (sys.stdout, sys.stderr):
+            if stream and hasattr(stream, "reconfigure"):
+                stream.reconfigure(encoding="utf-8", errors="replace")
     os.umask(0o077)
     try:
         return dispatch(sys.argv[1:] if argv is None else argv)
-    except (OSError, KeyError, RuntimeError, ValueError, subprocess.SubprocessError) as exc:
-        print(f"orca-im: {exc}", file=sys.stderr)
+    except KeyboardInterrupt:
+        print("操作中断。首次接入可重新执行同一条 setup 命令续跑。", file=sys.stderr)
+        return 130
+    except (
+        OSError,
+        KeyError,
+        RuntimeError,
+        UnicodeError,
+        ValueError,
+        subprocess.SubprocessError,
+        *TIMEOUT_ERRORS,
+    ) as exc:
+        if sys.stderr is None:
+            import logging
+
+            logging.error("Bridge failed: %s", exc)
+        else:
+            print(f"orca-im: {exc}", file=sys.stderr)
         return 1

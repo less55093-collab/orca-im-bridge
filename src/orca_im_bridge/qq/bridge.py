@@ -6,7 +6,6 @@ import argparse
 import asyncio
 import contextlib
 import dataclasses
-import fcntl
 import hashlib
 import json
 import logging
@@ -21,8 +20,19 @@ from collections import Counter
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
+from .. import ipc, maintenance
 from ..attachments import read_attachment
-from ..config import ModelSpec, deadline, model_map, resolve, runtime
+from ..config import (
+    TIMEOUT_ERRORS,
+    ModelSpec,
+    deadline,
+    load,
+    model_map,
+    resolve,
+    runtime,
+)
+from ..delivery import deliver
+from ..filelock import FileLock
 from ..orca import (
     ORCA_MISSING_AGENT_CODES,
     _is_assistant_item,
@@ -49,17 +59,16 @@ from .qqbot import (
 def configure(config):
     # One daemon / controller per process. Share the exact same paths in both.
     global BRIDGE_DIR, STATE_DIR, CACHE_DIR, LOGS_DIR, CONFIG_PATH, SESSIONS_PATH, SOCKET_PATH
-    global ACCOUNTS_DIR, BOT_HOME, WORKTREE_ID, BOT_NAME, OWNER_NAME, ORCA_BIN, DEFAULT_MODEL_KEY
+    global BOT_HOME, WORKTREE_ID, BOT_NAME, OWNER_NAME, ORCA_BIN, DEFAULT_MODEL_KEY
     global MODEL_PRESETS, _PRESET_MAP, SETTINGS
     SETTINGS = config
     BRIDGE_DIR = Path(config["data_dir"])
     STATE_DIR = BRIDGE_DIR / "state"
-    ACCOUNTS_DIR = STATE_DIR / "weixin" / "accounts"
     CACHE_DIR = BRIDGE_DIR / "cache"
     LOGS_DIR = BRIDGE_DIR / "logs"
     CONFIG_PATH = BRIDGE_DIR / "config.json"
     SESSIONS_PATH = STATE_DIR / "sessions.json"
-    SOCKET_PATH = STATE_DIR / "bridge.sock"
+    SOCKET_PATH = ipc.endpoint(STATE_DIR)
     BOT_HOME = Path(config["bot_home"])
     BOT_NAME = config["bot_name"]
     OWNER_NAME = config.get("owner_name", "主人")
@@ -111,6 +120,7 @@ logger = logging.getLogger("orca.qq.bridge")
 class QQTurn:
     marker: str = dataclasses.field(default_factory=lambda: uuid.uuid4().hex[:12])
     superseded: bool = False
+    batch: list = dataclasses.field(default_factory=list)
     delivering: bool = False
     native_sid: str = ""
     operation_id: str = ""
@@ -277,6 +287,7 @@ def _hash_text(text: str) -> str:
 
 class OrcaQQBridge:
     def __init__(self, config: Dict[str, Any]):
+        self.config = config
         self.account_id = config["app_id"]
         self.store = SessionStore(SESSIONS_PATH)
         self.qq = QQBot(config, CACHE_DIR, STATE_DIR, self.on_qq_message)
@@ -303,7 +314,7 @@ class OrcaQQBridge:
         self._ipc_clients: set[asyncio.Task[Any]] = set()
         self._switching: Counter[str] = Counter()
         self._watcher_task: Optional[asyncio.Task[None]] = None
-        self._lock_fd: int | None = None
+        self._lock = FileLock(STATE_DIR / "bridge.lock")
         self._running = False
         self._stopping = False
 
@@ -333,28 +344,12 @@ class OrcaQQBridge:
             directory.mkdir(mode=0o700, exist_ok=True)
             require_private(directory, 0o700, stat.S_ISDIR)
 
-        fd = os.open(STATE_DIR / "bridge.lock", os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
+        if not self._lock.acquire():
+            raise RuntimeError("QQ bridge already running or lock unavailable")
         try:
-            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except OSError:
-            os.close(fd)
-            raise RuntimeError("QQ bridge already running or lock unavailable") from None
-        self._lock_fd = fd
-        try:
-            try:
-                require_private(SOCKET_PATH, 0o600, stat.S_ISSOCK)
-                SOCKET_PATH.unlink()
-            except FileNotFoundError:
-                pass
-            self._ipc_server = await asyncio.start_unix_server(
-                self._handle_ipc_client,
-                path=str(SOCKET_PATH),
-                start_serving=False,
-                limit=IPC_LIMIT,
-            )
-            SOCKET_PATH.chmod(0o600)
-            require_private(SOCKET_PATH, 0o600, stat.S_ISSOCK)
-            await self._ipc_server.start_serving()
+            if self.config.get("data_dir") and load(CONFIG_PATH, "qq") != self.config:
+                raise RuntimeError("Configuration changed during startup. Restart the service")
+            self._ipc_server = await ipc.start(self, SOCKET_PATH)
             self._stopping = False
             self._running = True
             await self.qq.start()
@@ -381,9 +376,7 @@ class OrcaQQBridge:
             await asyncio.gather(*tasks, return_exceptions=True)
             await self.qq.stop()
         finally:
-            if self._lock_fd is not None:
-                os.close(self._lock_fd)
-                self._lock_fd = None
+            self._lock.release()
         logger.info("QQ bridge stopped")
 
     # --- Orca Session Helpers ---
@@ -547,6 +540,10 @@ class OrcaQQBridge:
         if turn.superseded or task.done():
             return
         turn.superseded = True
+        if not turn.operation_id and turn.batch:
+            self._debounce_batches.setdefault(peer_id, [])[:0] = turn.batch
+            if peer_id not in self._debounce_tasks:
+                self._schedule_flush(peer_id)
         key = (peer_id, turn.native_sid)
         if self._pending_orca.get(key) is turn and key not in self._interrupt_tasks:
             self._start_interrupt(key, turn)
@@ -554,6 +551,12 @@ class OrcaQQBridge:
             task.cancel()
 
     async def _switch_model(self, peer_id: str, spec: ModelSpec, *, force_new=False):
+        if (
+            not force_new
+            and spec.key == self.store.get_active_spec(peer_id).key
+            and self._peer_lock(peer_id).locked()
+        ):
+            return self.store.peer(peer_id)["sessions"].get(spec.key, ""), spec, False
         self._switching[peer_id] += 1
         try:
             if force_new or spec.key != self.store.get_active_spec(peer_id).key:
@@ -588,7 +591,7 @@ class OrcaQQBridge:
     def _format_models_help(self, current_sid: str, spec: ModelSpec) -> str:
         session = f"{current_sid[:8]}…" if current_sid else "尚未创建"
         lines = [
-            "🤖 **Bot QQ专属会话 · 模型与指令**",
+            f"🤖 **{BOT_NAME} QQ专属会话 · 模型与指令**",
             f"- **当前模型**：`{spec.key}` — {spec.label}",
             f"- **Orca 会话**：{session}",
             "",
@@ -630,7 +633,7 @@ class OrcaQQBridge:
         if cmd == "/status":
             status = await self._status_for(peer_id)
             msg = (
-                "📡 Bot QQ 网关状态\n"
+                f"📡 {BOT_NAME} QQ 网关状态\n"
                 f"- 状态：{status['session_state']}\n"
                 f"- 模型：{status['active_model']} ({status['model_label']})\n"
                 f"- Orca 会话：{status['session_id'] or '尚未创建'}"
@@ -644,10 +647,20 @@ class OrcaQQBridge:
             if spec is None:
                 await self.qq.send_text(peer_id, "⚠️ 未识别的模型，请发送 /model 查看可用列表。")
                 return True
+            if (
+                not force_new
+                and spec.key == self.store.get_active_spec(peer_id).key
+                and self._peer_lock(peer_id).locked()
+            ):
+                if len(parts) >= 3 and parts[2].strip():
+                    await self._enqueue_turn(dataclasses.replace(event, text=parts[2].strip()))
+                else:
+                    await self.qq.send_text(peer_id, f"{BOT_NAME} 已在使用 {spec.label} ({spec.key})")
+                return True
             sid, _, created = await self._switch_model(peer_id, spec, force_new=force_new)
             if len(parts) >= 3 and parts[2].strip():
                 await self._enqueue_turn(dataclasses.replace(event, text=parts[2].strip()), interrupt=False)
-            verb = "新建会话" if force_new else "已切换模型"
+            verb = f"{BOT_NAME} 新建会话" if force_new else "已切换模型"
             await self.qq.send_text(
                 peer_id,
                 f"✅ {verb}：{spec.label} ({spec.key})\n"
@@ -754,7 +767,7 @@ class OrcaQQBridge:
                             "message": "已清空当前会话上下文，模型和 Orca 会话 ID 保持不变。",
                         }
                     return {"session_id": sid, **result}
-            except TimeoutError:
+            except TIMEOUT_ERRORS:
                 return {
                     "ok": False,
                     "error": f"等待 `/{command}` 超时，Orca 尚未确认结果。请在 Orca 核对后再试。",
@@ -833,6 +846,12 @@ class OrcaQQBridge:
     async def on_qq_message(self, event: InboundQQMessage) -> None:
         if self._stopping or not self.qq.allowed(event.chat_id):
             return
+        if (event.text or "").lstrip().startswith("/") and not event.media_paths:
+            self._track_turn_task(asyncio.create_task(self._handle_message(event)))
+            return
+        await self._handle_message(event)
+
+    async def _handle_message(self, event):
         try:
             if await self._try_handle_slash_command(event):
                 return
@@ -852,6 +871,9 @@ class OrcaQQBridge:
         self._debounce_batches.setdefault(peer_id, []).append(event)
         if interrupt:
             self._supersede_foreground(peer_id)
+        self._schedule_flush(peer_id)
+
+    def _schedule_flush(self, peer_id):
         existing = self._debounce_tasks.get(peer_id)
         if existing and not existing.done():
             existing.cancel()
@@ -868,7 +890,7 @@ class OrcaQQBridge:
                     return
                 batch = self._debounce_batches.pop(peer_id)
                 self._debounce_tasks.pop(peer_id)
-                turn = QQTurn()
+                turn = QQTurn(batch=batch, peer_id=peer_id)
                 self._foreground[peer_id] = (turn, task)
                 try:
                     await self._execute_turn_batch(peer_id, batch, turn)
@@ -1019,7 +1041,9 @@ class OrcaQQBridge:
                 if text:
                     if not still_current():
                         return abandoned()
-                    if not await self.qq.send_text(peer_id, text, should_send=still_current):
+                    if not await deliver(
+                        item_key, self.qq.send_text, peer_id, text, should_send=still_current
+                    ):
                         return abandoned()
                     self._remember_delivery(self._delivery_key(peer_id, "text", text), "automatic")
                 settle()
@@ -1751,7 +1775,7 @@ class OrcaQQBridge:
                         params = turn.cancel_params
                         try:
                             result = await run_orca_native_json("agentSession.cancel", params)
-                        except (RuntimeError, OSError, TimeoutError):
+                        except (RuntimeError, OSError, *TIMEOUT_ERRORS):
                             await asyncio.sleep(INTERRUPT_POLL_SECONDS)
                             continue
                         value = result.get("value") or {}
@@ -1887,7 +1911,7 @@ class OrcaQQBridge:
                         # the next input can withdraw it before submitting.
                         raise RuntimeError("Orca 拒绝了本轮消息，请在 Orca 查看会话。")
                     await asyncio.sleep(TURN_POLL_SECONDS)
-        except TimeoutError as exc:
+        except TIMEOUT_ERRORS as exc:
             raise TimeoutError(
                 f"等待 Bot 回复超时（>{int(TURN_TIMEOUT_SECONDS)}s），请发送 /status 查看会话状态。"
             ) from exc
@@ -2114,10 +2138,9 @@ class OrcaQQBridge:
             try:
                 raw = await asyncio.wait_for(reader.readline(), timeout=10.0)
                 req = json.loads(raw) if raw else None
-                if not isinstance(req, dict):
-                    raise ValueError
+                ipc.authenticate(req, self._ipc_token)
                 response = await self._dispatch_ipc(req.get("action"), req)
-            except (UnicodeError, ValueError, RecursionError, TimeoutError):
+            except (UnicodeError, ValueError, RecursionError, *TIMEOUT_ERRORS):
                 response = {"ok": False, "error": "Invalid or timed-out IPC request"}
             except QQError as error:
                 response = {"ok": False, "error": str(error)}
@@ -2126,17 +2149,22 @@ class OrcaQQBridge:
                 response = {"ok": False, "error": "QQ bridge request failed"}
             writer.write((json.dumps(response, ensure_ascii=False) + "\n").encode("utf-8"))
             await asyncio.wait_for(writer.drain(), timeout=5)
-        except (OSError, TimeoutError):
+        except (OSError, *TIMEOUT_ERRORS):
             pass
         finally:
             writer.close()
-            with contextlib.suppress(OSError, TimeoutError):
+            with contextlib.suppress(OSError, *TIMEOUT_ERRORS):
                 await asyncio.wait_for(writer.wait_closed(), timeout=2)
 
     async def _dispatch_ipc(self, action: str, req: dict) -> dict:
         peer_id = req.get("to") or self.qq.home_peer
         if action == "status" and not peer_id and self.qq._binding:
-            return {"ok": True, "waiting_for_first_dm": True}
+            return {
+                "ok": True,
+                "waiting_for_first_dm": True,
+                "gateway_connected": self.qq.connected,
+                "app_id": self.account_id,
+            }
         if self._stopping or not self.qq.allowed(peer_id):
             return {"ok": False, "error": "Destination is not on the QQ allowlist"}
         if action in ("compact", "clear"):
@@ -2197,39 +2225,12 @@ class OrcaQQBridge:
         return {"ok": not errors, "message_ids": ids, "errors": errors}
 
 
-def _setup_logging(verbose: bool) -> None:
-    logging.basicConfig(
-        level=logging.DEBUG if verbose else logging.INFO,
-        format="%(asctime)s %(levelname)s %(name)s: %(message)s",
-        stream=sys.stdout,
-    )
-    # Transport diagnostics from dependency modules can include request URLs.
-    for name in ("aiohttp", "asyncio"):
-        logging.getLogger(name).setLevel(logging.CRITICAL)
+def _setup_logging(verbose=False):
+    maintenance.setup_logging(LOGS_DIR, verbose)
 
 
-async def _ipc_call(payload: dict, timeout: float = 60.0) -> dict:
-    try:
-        require_private(STATE_DIR, 0o700, stat.S_ISDIR)
-        require_private(SOCKET_PATH, 0o600, stat.S_ISSOCK)
-    except FileNotFoundError:
-        raise RuntimeError("QQ bridge is not running (missing control socket)") from None
-    data = (json.dumps(payload, ensure_ascii=False) + "\n").encode("utf-8")
-    if len(data) >= IPC_LIMIT:
-        raise ValueError("QQ control request exceeds 256 KiB")
-    reader, writer = await asyncio.wait_for(
-        asyncio.open_unix_connection(str(SOCKET_PATH), limit=IPC_LIMIT),
-        timeout=5,
-    )
-    try:
-        writer.write(data)
-        await asyncio.wait_for(writer.drain(), timeout=5)
-        line = await asyncio.wait_for(reader.readline(), timeout=timeout)
-        return json.loads(line) if line else {"ok": False, "error": "Empty QQ bridge response"}
-    finally:
-        writer.close()
-        with contextlib.suppress(OSError, TimeoutError):
-            await asyncio.wait_for(writer.wait_closed(), timeout=2)
+async def _ipc_call(payload, timeout=60.0):
+    return await ipc.call(SOCKET_PATH, payload, timeout)
 
 
 async def _run_daemon() -> int:
@@ -2238,11 +2239,15 @@ async def _run_daemon() -> int:
     stop = asyncio.Event()
     loop = asyncio.get_running_loop()
     for sig in (signal.SIGINT, signal.SIGTERM):
-        loop.add_signal_handler(sig, stop.set)
+        with contextlib.suppress(NotImplementedError):
+            loop.add_signal_handler(sig, stop.set)
     await bridge.start()
+    cleanup = asyncio.create_task(maintenance.maintain(CACHE_DIR, SETTINGS.get("cache_days", 7)))
     try:
         await stop.wait()
     finally:
+        cleanup.cancel()
+        await asyncio.gather(cleanup, return_exceptions=True)
         await bridge.stop()
     return 0
 
@@ -2288,10 +2293,7 @@ def main(argv=None) -> int:
             file = LOGS_DIR / ("bridge.error.log" if args.error else "bridge.log")
             if not file.is_file():
                 raise RuntimeError("QQ bridge log is not available")
-            tail = ["/usr/bin/tail", "-n", str(args.lines)]
-            if args.follow:
-                tail.append("-f")
-            os.execv(tail[0], [*tail, str(file)])
+            return maintenance.tail(file, args.lines, args.follow)
         payload = {"action": args.command, "to": args.to}
         timeout = 60
         if args.command == "model":
@@ -2314,16 +2316,13 @@ def main(argv=None) -> int:
                 ).decode()
             if not text.strip() and not args.file:
                 parser.error("send requires --text, --text-file or --file")
-            files = []
-            for path in args.file:
-                absolute = os.path.join(os.getcwd(), os.path.expanduser(path))
-                files.append("/".join(part for part in absolute.split("/") if part != "."))
+            files = [str(Path(os.getcwd()) / Path(path).expanduser()) for path in args.file]
             payload.update(text=text, files=files)
             timeout = 240
         response = asyncio.run(_ipc_call(payload, timeout=timeout))
         print(json.dumps(response, ensure_ascii=False, indent=2))
         return 0 if response.get("ok") else 1
-    except (RuntimeError, ValueError, OSError, TimeoutError, UnicodeError) as error:
+    except (RuntimeError, ValueError, OSError, *TIMEOUT_ERRORS, UnicodeError) as error:
         message = str(error) if type(error) is RuntimeError else type(error).__name__
         print(f"QQ bridge: {message}", file=sys.stderr)
         return 1

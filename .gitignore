@@ -13,3 +13,9 @@ config.json
 dist/
 build/
 .pytest_cache/
+login-qr.png
+.env
+*.sock
+*.lock
+*.endpoint.json
+.ruff_cache/

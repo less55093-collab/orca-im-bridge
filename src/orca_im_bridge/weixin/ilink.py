@@ -6,7 +6,6 @@ import asyncio
 import base64
 import contextlib
 import dataclasses
-import fcntl
 import hashlib
 import io
 import json
@@ -18,11 +17,9 @@ import secrets
 import ssl
 import subprocess
 import sys
-import tempfile
 import textwrap
 import time
 import uuid
-from datetime import datetime
 from functools import partial
 from pathlib import Path
 from typing import Any, Awaitable, Callable, Dict, List, Optional, Tuple
@@ -33,8 +30,10 @@ import certifi
 from cryptography.hazmat.backends import default_backend
 from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
 
-from ..attachments import read_attachment
-from ..config import atomic, private_dir
+from ..attachments import cache_attachment, read_attachment
+from ..config import TIMEOUT_ERRORS, atomic, private_dir
+from ..delivery import Progress
+from ..filelock import FileLock
 
 logger = logging.getLogger("orca.weixin.ilink")
 
@@ -110,21 +109,7 @@ def safe_id(value: Optional[str], keep: int = 10) -> str:
 def atomic_json_write(path: Path, data: Any, mode: int = 0o600) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     payload = json.dumps(data, ensure_ascii=False, indent=2) + "\n"
-    fd, tmp_name = tempfile.mkstemp(prefix=f".{path.name}.", dir=str(path.parent))
-    tmp_path = Path(tmp_name)
-    try:
-        with os.fdopen(fd, "w", encoding="utf-8") as handle:
-            handle.write(payload)
-            handle.flush()
-            os.fsync(handle.fileno())
-        tmp_path.chmod(mode)
-        if tmp_path.stat().st_mode & 0o777 != mode:
-            raise ValueError("Cannot secure account file")
-        os.replace(tmp_path, path)
-    except Exception:
-        with contextlib.suppress(OSError):
-            tmp_path.unlink()
-        raise
+    atomic(path, payload.encode(), mode)
 
 
 def read_json(path: Path) -> Any:
@@ -149,32 +134,6 @@ class MessageDeduplicator:
             return True
         self._seen[key] = now
         return False
-
-
-class SingleInstanceLock:
-    def __init__(self, lock_path: Path):
-        self._path = lock_path
-        self._fd: Optional[int] = None
-
-    def acquire(self) -> bool:
-        self._path.parent.mkdir(parents=True, exist_ok=True)
-        fd = os.open(str(self._path), os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
-        try:
-            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-            os.ftruncate(fd, 0)
-            os.write(fd, f"{os.getpid()}\n".encode("ascii"))
-            self._fd = fd
-            return True
-        except OSError:
-            os.close(fd)
-            return False
-
-    def release(self) -> None:
-        if self._fd is not None:
-            with contextlib.suppress(OSError):
-                fcntl.flock(self._fd, fcntl.LOCK_UN)
-                os.close(self._fd)
-            self._fd = None
 
 
 class ContextTokenStore:
@@ -681,7 +640,12 @@ class WeixinILinkClient:
         self.token_store = ContextTokenStore(accounts_dir)
         self.typing_cache = TypingTicketCache()
         self.dedup = MessageDeduplicator()
-        self._lock = SingleInstanceLock(accounts_dir / f"{self.account_id}.poll.lock")
+        self._fallback = MessageDeduplicator(7)
+        self._incoming = asyncio.Lock()
+        self._inbound_tasks = set()
+        self._progress = Progress()
+        self._outgoing = asyncio.Lock()
+        self._lock = FileLock(accounts_dir / f"{self.account_id}.poll.lock")
 
         self._running = False
         self._poll_session: Optional[aiohttp.ClientSession] = None
@@ -737,6 +701,9 @@ class WeixinILinkClient:
             with contextlib.suppress(asyncio.CancelledError):
                 await self._poll_task
         self._poll_task = None
+        for pending in self._inbound_tasks:
+            pending.cancel()
+        await asyncio.gather(*self._inbound_tasks, return_exceptions=True)
         for attr in ("_poll_session", "_send_session"):
             sess = getattr(self, attr)
             if sess and not sess.closed:
@@ -775,7 +742,7 @@ class WeixinILinkClient:
                         token=self.token,
                         timeout_ms=timeout_ms,
                     )
-                except asyncio.TimeoutError:
+                except TIMEOUT_ERRORS:
                     response = {"ret": 0, "msgs": [], "get_updates_buf": sync_buf}
 
                 suggested_timeout = response.get("longpolling_timeout_ms")
@@ -807,7 +774,12 @@ class WeixinILinkClient:
 
                 consecutive_failures = 0
                 for message in response.get("msgs") or []:
-                    asyncio.create_task(self._handle_raw_message(message))
+                    # Keep fetching while a previous media download holds the ordered lock.
+                    if len(self._inbound_tasks) >= 128:
+                        await asyncio.wait(self._inbound_tasks, return_when=asyncio.FIRST_COMPLETED)
+                    task = asyncio.create_task(self._handle_raw_message(message))
+                    self._inbound_tasks.add(task)
+                    task.add_done_callback(self._inbound_tasks.discard)
 
                 new_buf = str(response.get("get_updates_buf") or "")
                 if new_buf and new_buf != sync_buf:
@@ -826,12 +798,13 @@ class WeixinILinkClient:
                     await self._recycle_poll_session()
 
     async def _save_media_bytes(self, data: bytes, filename: str) -> str:
-        day_dir = self.cache_dir / datetime.now().strftime("%Y-%m-%d")
-        day_dir.mkdir(parents=True, exist_ok=True)
-        safe_name = re.sub(r"[^\w.\-\u4e00-\u9fff]+", "_", Path(filename).name) or "media.bin"
-        dest = day_dir / f"{int(time.time() * 1000)}_{secrets.token_hex(3)}_{safe_name}"
-        await asyncio.to_thread(dest.write_bytes, data)
-        return str(dest)
+        def write():
+            name = re.sub(r"[^\w.-]+", "_", Path(filename).name)[:64] or "media.bin"
+            with cache_attachment(self.cache_dir, name) as (dest, stream):
+                stream.write(data)
+            return str(dest)
+
+        return await asyncio.to_thread(write)
 
     async def _download_item_media(self, item: Dict[str, Any]) -> Tuple[Optional[str], str]:
         assert self._poll_session is not None
@@ -871,7 +844,12 @@ class WeixinILinkClient:
             logger.warning("Failed to download inbound %s: %s", item_key, exc)
             return None, mime
 
-    async def _handle_raw_message(self, message: Dict[str, Any]) -> None:
+    async def _handle_raw_message(self, message):
+        # One allowed sender. Preserve arrival order across slow CDN downloads.
+        async with self._incoming:
+            await self._process_message(message)
+
+    async def _process_message(self, message):
         try:
             sender_id = str(message.get("from_user_id") or "").strip()
             message_id = str(message.get("message_id") or "").strip()
@@ -885,7 +863,9 @@ class WeixinILinkClient:
             if text and not any(
                 it.get("type") in {ITEM_IMAGE, ITEM_VIDEO, ITEM_FILE, ITEM_VOICE} for it in item_list
             ):
-                if self.dedup.is_duplicate(f"content:{sender_id}:{hashlib.md5(text.encode()).hexdigest()}"):
+                if not message_id and self._fallback.is_duplicate(
+                    f"content:{sender_id}:{hashlib.md5(text.encode()).hexdigest()}"
+                ):
                     return
 
             chat_type, chat_id = _guess_chat_type(message, self.account_id)
@@ -1080,25 +1060,27 @@ class WeixinILinkClient:
         chunks = split_weixin_chunks(text, MAX_MESSAGE_LENGTH)
         if not chunks:
             return []
-        context_token = self.token_store.get(self.account_id, chat_id)
-        sent_ids: List[str] = []
-        for idx, chunk in enumerate(chunks):
-            cid = f"orca-wx-{uuid.uuid4().hex}"
-            await self._send_text_chunk(
-                chat_id=chat_id, chunk=chunk, context_token=context_token, client_id=cid
-            )
-            sent_ids.append(cid)
-            if idx < len(chunks) - 1 and self._send_chunk_delay_seconds > 0:
-                await asyncio.sleep(self._send_chunk_delay_seconds)
-        return sent_ids
+        async with self._outgoing:
+            context_token = self.token_store.get(self.account_id, chat_id)
+            key, ids = self._progress.begin(chat_id, text)
+            for idx, chunk in enumerate(chunks):
+                if idx < len(ids):
+                    continue
+                cid = f"orca-wx-{uuid.uuid4().hex}"
+                await self._send_text_chunk(
+                    chat_id=chat_id, chunk=chunk, context_token=context_token, client_id=cid
+                )
+                ids.append(cid)
+                if idx + 1 < len(chunks):
+                    await asyncio.sleep(self._send_chunk_delay_seconds)
+            self._progress.finish(key)
+            return ids
 
     async def send_file(self, chat_id: str, file_path: str, caption: str = "") -> str:
         assert self._send_session is not None
         if not self._is_dm_allowed(chat_id):
             raise ValueError("Destination refused")
         p = Path(file_path).expanduser()
-        if not p.is_file():
-            raise FileNotFoundError(f"File not found: {file_path}")
         plaintext = await asyncio.to_thread(
             read_attachment, self.accounts_dir.parent.parent, str(p), 100 * 1024 * 1024
         )
@@ -1175,7 +1157,7 @@ class WeixinILinkClient:
             raise RuntimeError(f"iLink media send failed: ret={ret} errcode={errcode} errmsg={errmsg}")
 
 
-def render_qr(value, path, open_qr=False):
+def render_qr(value, path, open_qr=False, print_link=False):
     import qrcode
 
     if not value:
@@ -1187,16 +1169,35 @@ def render_qr(value, path, open_qr=False):
     qr.make_image().save(png, format="PNG")
     path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
     atomic(path, png.getvalue())
-    print(f"扫码链接（请勿转发）: {value}\nPNG: {path}", flush=True)
-    if open_qr and sys.platform == "darwin":
-        subprocess.run(["/usr/bin/open", str(path)], check=False)
-    with contextlib.suppress(UnicodeError, OSError):
-        qr.print_ascii(invert=True)
+    print(f"PNG: {path}", flush=True)
+    if open_qr:
+        if sys.platform == "darwin":
+            subprocess.run(["/usr/bin/open", str(path)], check=False)
+        elif os.name == "nt":
+            os.startfile(str(path))
+    if print_link or (
+        not open_qr and sys.stdout and sys.stdout.isatty() and not os.getenv("ORCA_AGENT_SESSION_ID")
+    ):
+        print(f"扫码链接（请勿转发）: {value}")
+        with contextlib.suppress(UnicodeError, OSError):
+            qr.print_ascii(invert=True)
 
 
 def ilink_host(value):
     parsed = urlparse(value)
-    if parsed.scheme != "https" or not (parsed.hostname or "").endswith(".weixin.qq.com") or parsed.username:
+    if (
+        parsed.scheme != "https"
+        or parsed.port not in (None, 443)
+        or parsed.username is not None
+        or parsed.password is not None
+        or parsed.path
+        or parsed.params
+        or parsed.query
+        or parsed.fragment
+        or not re.fullmatch(
+            r"https://(?:[a-z0-9](?:[a-z0-9-]*[a-z0-9])?\.)+weixin\.qq\.com(?::443)?", value, re.I
+        )
+    ):
         raise ValueError("Unexpected iLink host")
     return value
 
@@ -1205,6 +1206,7 @@ async def qr_login(
     accounts_dir: Path,
     *,
     qr_out=None,
+    print_link=False,
     open_qr=False,
     expected_owner=None,
     bot_type: str = "3",
@@ -1226,7 +1228,7 @@ async def qr_login(
             raise RuntimeError("Missing iLink QR code")
 
         print("\n请使用手机微信扫描下方二维码登录 iLink 网关：")
-        render_qr(qrcode_url or qrcode_value, qr_out, open_qr)
+        render_qr(qrcode_url or qrcode_value, qr_out, open_qr, print_link)
 
         deadline = time.monotonic() + timeout_seconds
         current_base_url = ILINK_BASE_URL
@@ -1239,10 +1241,10 @@ async def qr_login(
                     endpoint=f"{EP_GET_QR_STATUS}?qrcode={qrcode_value}",
                     timeout_ms=QR_TIMEOUT_MS,
                 )
-            except asyncio.TimeoutError:
+            except TIMEOUT_ERRORS:
                 continue
             except Exception as exc:
-                logger.warning("QR poll error: %s", exc)
+                logger.warning("QR poll failed (%s)", type(exc).__name__)
                 await asyncio.sleep(1)
                 continue
 
@@ -1269,7 +1271,7 @@ async def qr_login(
                 )
                 qrcode_value = str(qr_resp.get("qrcode") or "")
                 qrcode_url = str(qr_resp.get("qrcode_img_content") or "")
-                render_qr(qrcode_url or qrcode_value, qr_out, open_qr)
+                render_qr(qrcode_url or qrcode_value, qr_out, open_qr, print_link)
             elif status == "confirmed":
                 account_id = str(status_resp.get("ilink_bot_id") or "")
                 token = str(status_resp.get("bot_token") or "")
@@ -1278,7 +1280,7 @@ async def qr_login(
                 ilink_host(base_url)
                 if not user_id.strip() or (expected_owner and expected_owner != user_id):
                     raise ValueError("Missing or mismatched WeChat owner")
-                if not account_id or "/" in account_id or not token:
+                if not account_id or any(c in account_id for c in "/\\:") or not token:
                     raise RuntimeError("QR confirmed but missing ilink_bot_id or bot_token")
                 saved_at = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
                 atomic_json_write(

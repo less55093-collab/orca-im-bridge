@@ -6,6 +6,7 @@ import hashlib
 import json
 import logging
 import os
+import sys
 import time
 import uuid
 from pathlib import Path
@@ -21,9 +22,16 @@ async def native_call(
 ) -> Dict[str, Any]:
     # agent send submits plain text. Use the installed app's own authenticated
     # runtime client to call the same structured RPC as the chat composer.
-    contents = Path(binary).resolve().parents[2]
-    electron = contents / "MacOS" / "Orca"
-    client = contents / "Resources" / "app.asar.unpacked" / "out" / "cli" / "runtime" / "client.js"
+    resolved = Path(binary).resolve()
+    if len(resolved.parents) < 3:
+        raise RuntimeError("Expected Orca application CLI path")
+    contents = resolved.parents[2]
+    electron = contents / "Orca.exe" if sys.platform == "win32" else contents / "MacOS/Orca"
+    client = (
+        contents
+        / ("resources" if sys.platform == "win32" else "Resources")
+        / "app.asar.unpacked/out/cli/runtime/client.js"
+    )
     if not electron.is_file() or not client.is_file():
         raise RuntimeError("当前 Orca 安装中找不到原生会话命令客户端。")
     script = """

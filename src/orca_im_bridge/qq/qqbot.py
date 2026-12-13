@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import asyncio
 import base64
-import contextlib
 import dataclasses
 import datetime as dt
 import ipaddress
@@ -18,7 +17,6 @@ import socket
 import ssl
 import stat
 import time
-import uuid
 from pathlib import Path
 from typing import Awaitable, Callable
 from urllib.parse import quote
@@ -27,9 +25,11 @@ import aiohttp
 import certifi
 from yarl import URL
 
-from ..attachments import UnsafeAttachment, read_attachment
-from ..config import atomic
+from ..attachments import UnsafeAttachment, cache_attachment, read_attachment
+from ..config import TIMEOUT_ERRORS, atomic
 from ..config import deadline as timeout_scope
+from ..delivery import Progress
+from ..privacy import check
 
 TOKEN_URL = "https://bots.qq.com/app/getAppAccessToken"
 API_BASE = "https://api.sgroup.qq.com"
@@ -80,7 +80,7 @@ OPEN_ID = re.compile(r"[A-Za-z0-9_-]{16,128}\Z")
 HTTPS_LINK = re.compile(r"https?://", re.IGNORECASE)
 URL_ERRORS = {11253, 40054010, 304003}
 AUTH_ERRORS = {11244, 11245, 40000001}
-PASSIVE_WINDOW = 270
+PASSIVE_WINDOW = 3300
 PASSIVE_LIMIT = 4  # Current documented C2C per-message maximum.
 MAX_TEXT = 1800
 MAX_DOWNLOAD = 20 * 1024 * 1024
@@ -114,8 +114,7 @@ def require_private(path: Path, mode: int, kind) -> None:
 
 
 def _require_private_stat(info: os.stat_result, mode: int, kind) -> None:
-    if not kind(info.st_mode) or info.st_uid != os.getuid() or stat.S_IMODE(info.st_mode) != mode:
-        raise ValueError("QQ bridge path has unsafe ownership, type or permissions")
+    check(info, mode, kind)
 
 
 def load_config(path: Path) -> dict:
@@ -141,16 +140,16 @@ def validate(data):
             and allowed == [owner]
             and data.get("allowed_openid", owner) == owner
         )
-    if (
-        data.get("dm_policy") != "allowlist"
-        or data.get("group_policy") != "disabled"
-        or not valid
-        or not isinstance(data.get("app_id"), str)
-        or not data["app_id"].isdigit()
-        or not isinstance(data.get("client_secret"), str)
-        or len(data["client_secret"]) != 32
-    ):
-        raise ValueError("Invalid QQ bridge config or access policy")
+    if not isinstance(data.get("app_id"), str) or not re.fullmatch("[0-9]+", data["app_id"]):
+        raise ValueError("QQ AppID 必须为数字 (digits only)")
+    if not isinstance(data.get("client_secret"), str) or len(data["client_secret"]) != 32:
+        raise ValueError("QQ AppSecret 长度应为 32 (expected 32 characters)")
+    if not valid:
+        raise ValueError("Invalid QQ OpenID 或首聊绑定配置不一致")
+    if data.get("dm_policy") != "allowlist" or data.get("group_policy") != "disabled":
+        raise ValueError("QQ requires allowlist DM and disabled groups")
+    if not isinstance(data.get("allow_fake_ip", False), bool):
+        raise ValueError("allow_fake_ip must be boolean")
     return data
 
 
@@ -220,17 +219,18 @@ class PassiveReply:
 class PublicResolver(aiohttp.abc.AbstractResolver):
     """Check the resolved addresses used by the connector itself."""
 
-    def __init__(self):
+    def __init__(self, allow_fake_ip=False):
+        self.allow_fake_ip = allow_fake_ip
         self.resolver = aiohttp.DefaultResolver()
 
     async def resolve(self, host: str, port: int = 0, family: int = socket.AF_UNSPEC):
         addresses = await self.resolver.resolve(host, port, family)
         for row in addresses:
             addr = ipaddress.ip_address(row["host"])
-            if addr not in CLASH_FAKE_IP and (not addr.is_global or addr.is_multicast or addr.is_reserved):
-                raise AttachmentAddressBlocked(
-                    "QQ attachment host resolved outside public and Clash Fake-IP ranges"
-                )
+            if not (self.allow_fake_ip and addr in CLASH_FAKE_IP) and (
+                not addr.is_global or addr.is_multicast or addr.is_reserved
+            ):
+                raise AttachmentAddressBlocked("QQ attachment host resolved outside allowed ranges")
         return addresses
 
     async def close(self):
@@ -316,42 +316,6 @@ def _filename(value: str) -> str:
     return path.stem[:42] + path.suffix[:12]
 
 
-def _file_identity(info: os.stat_result) -> tuple[int, int]:
-    return info.st_dev, info.st_ino
-
-
-@contextlib.contextmanager
-def _cache_attachment(cache_dir: Path, name: str):
-    day = dt.date.today().isoformat()
-    directory_flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
-    with contextlib.ExitStack() as cleanup:
-        cache_fd = os.open(cache_dir, directory_flags)
-        cleanup.callback(os.close, cache_fd)
-        cache_info = os.fstat(cache_fd)
-        _require_private_stat(cache_info, 0o700, stat.S_ISDIR)
-        with contextlib.suppress(FileExistsError):
-            os.mkdir(day, mode=0o700, dir_fd=cache_fd)
-        day_fd = os.open(day, directory_flags, dir_fd=cache_fd)
-        cleanup.callback(os.close, day_fd)
-        day_info = os.fstat(day_fd)
-        _require_private_stat(day_info, 0o700, stat.S_ISDIR)
-        basename = f"{uuid.uuid4().hex}-{_filename(name)}"
-        fd = os.open(basename, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600, dir_fd=day_fd)
-        complete = False
-        try:
-            with os.fdopen(fd, "wb") as stream:
-                yield cache_dir / day / basename, stream
-            if _file_identity(cache_info) != _file_identity(cache_dir.lstat()) or _file_identity(
-                day_info
-            ) != _file_identity(os.stat(day, dir_fd=cache_fd, follow_symlinks=False)):
-                raise OSError("attachment cache directory changed")
-            complete = True
-        finally:
-            if not complete:
-                with contextlib.suppress(FileNotFoundError):
-                    os.unlink(basename, dir_fd=day_fd)
-
-
 def _read_attachment(state_dir: Path, path: str) -> tuple[bytes, str]:
     try:
         return read_attachment(state_dir, path, MAX_UPLOAD), _filename(Path(path).name)
@@ -383,6 +347,8 @@ class QQBot:
         clock: Callable[[], float] = time.monotonic,
     ):
         validate(config)
+        self._progress = Progress()
+        self._fake_ip = config.get("allow_fake_ip", False)
         self._binding = config.get("auto_bind_first_dm", False)
         self._app_id = config["app_id"]
         self._secret = config["client_secret"]
@@ -436,7 +402,7 @@ class QQBot:
                 cookie_jar=aiohttp.DummyCookieJar(),
                 middlewares=(self._guard_websocket,),
             )
-            self._resolver = PublicResolver()
+            self._resolver = PublicResolver(self._fake_ip)
             self._cdn = aiohttp.ClientSession(
                 connector=aiohttp.TCPConnector(
                     ssl=TLS,
@@ -490,7 +456,7 @@ class QQBot:
                 if not 200 <= response.status < 300 or code or not isinstance(data, dict):
                     raise QQError(route, status=response.status, code=code)
                 return response.status, data
-        except (aiohttp.ClientError, TimeoutError, OSError):
+        except (aiohttp.ClientError, *TIMEOUT_ERRORS, OSError):
             raise QQError(route, network=True) from None
 
     async def _refresh(self) -> tuple[int, int]:
@@ -613,7 +579,7 @@ class QQBot:
                 if not await self._connect(self._gateway_url(data)):
                     logger.error("QQ gateway rejected configuration or bot status; reconnect stopped")
                     return
-            except (QQError, aiohttp.ClientError, TimeoutError, OSError, ValueError) as error:
+            except (QQError, aiohttp.ClientError, *TIMEOUT_ERRORS, OSError, ValueError) as error:
                 # aiohttp exceptions can embed the WS URL and headers.
                 logger.warning(
                     "QQ gateway disconnected: %s",
@@ -656,7 +622,7 @@ class QQBot:
             if error.status == 401:
                 await self.token(rejected=token)
             raise QQError("gateway handshake", status=error.status) from None
-        except (TimeoutError, QQError):
+        except (*TIMEOUT_ERRORS, QQError):
             if resuming and not self._ready:
                 self._reset_resume()
             raise
@@ -744,7 +710,7 @@ class QQBot:
                 ack.clear()
                 async with timeout_scope(5):
                     await ws.send_json({"op": 1, "d": self._sequence})
-        except (aiohttp.ClientError, OSError, TimeoutError):
+        except (aiohttp.ClientError, OSError, *TIMEOUT_ERRORS):
             logger.warning("QQ gateway heartbeat failed")
         await ws.close()
 
@@ -899,7 +865,7 @@ class QQBot:
                             if suffix and not Path(_filename(name)).suffix:
                                 name = "attachment" + suffix
                         try:
-                            with _cache_attachment(self.cache_dir, name) as (path, stream):
+                            with cache_attachment(self.cache_dir, _filename(name)) as (path, stream):
                                 size = 0
                                 async for chunk in response.content.iter_chunked(65536):
                                     size += len(chunk)
@@ -909,7 +875,7 @@ class QQBot:
                         except ValueError:
                             raise AttachmentError("cache_error") from None
                         return path
-        except (AttachmentError, aiohttp.ClientError, TimeoutError, OSError) as error:
+        except (AttachmentError, aiohttp.ClientError, *TIMEOUT_ERRORS, OSError) as error:
             if isinstance(error, AttachmentError):
                 reason = error.reason
                 if reason == "redirect_refused":
@@ -919,7 +885,7 @@ class QQBot:
                 and isinstance(error.os_error, AttachmentAddressBlocked)
             ):
                 reason = "ssrf_blocked"
-            elif isinstance(error, (aiohttp.ClientError, TimeoutError)):
+            elif isinstance(error, (aiohttp.ClientError, *TIMEOUT_ERRORS)):
                 reason = "network_error"
             else:
                 reason = "cache_error"
@@ -971,20 +937,17 @@ class QQBot:
     ) -> list[str]:
         if not self.allowed(peer):
             raise QQError("destination refused")
-        ids = []
-        first_error = None
         async with self._send_locks.setdefault(peer, asyncio.Lock()):
-            for part in chunk_text(text):
+            key, ids = self._progress.begin(peer, text)
+            for index, part in enumerate(chunk_text(text)):
+                if index < len(ids):
+                    continue
                 if should_send is not None and not should_send():
-                    break
-                try:
-                    ids.append(await self._post_message(peer, {"msg_type": 0, "content": part}))
-                except QQError as error:
-                    if first_error is None:
-                        first_error = error
-        if first_error:
-            raise first_error
-        return ids
+                    self._progress.finish(key)
+                    return []
+                ids.append(await self._post_message(peer, {"msg_type": 0, "content": part}))
+            self._progress.finish(key)
+            return ids
 
     async def send_file(
         self,

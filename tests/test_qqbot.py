@@ -40,7 +40,7 @@ class FakeQQ(qqbot.QQBot):
 
 class QQTests(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self):
-        self.tmp = tempfile.TemporaryDirectory(prefix="nqq-", dir="/tmp")
+        self.tmp = tempfile.TemporaryDirectory(prefix="nqq-", dir=None if os.name == "nt" else "/tmp")
         self.addCleanup(self.tmp.cleanup)
         self.root = Path(self.tmp.name)
         self.outbox = self.root / "outbox"
@@ -438,7 +438,7 @@ class QQTests(unittest.IsolatedAsyncioTestCase):
         self.admit(2)
         await self.bot.send_text(PEER, "latest")
         self.assertEqual(self.messages[-1][1]["msg_id"], "in-2")
-        self.clock += 270
+        self.clock += qqbot.PASSIVE_WINDOW
         await self.bot.send_text(PEER, "expired")
         self.assertNotIn("msg_id", self.messages[-1][1])
 
@@ -487,12 +487,12 @@ class QQTests(unittest.IsolatedAsyncioTestCase):
                     await self.bot.send_text(PEER, "no link")
                 self.assertEqual(len(self.messages), 5)
 
-    async def test_active_quota_message_logged_and_other_fragments_attempted(self):
+    async def test_active_quota_message_logged_and_later_fragments_stopped(self):
         self.message_errors[:] = [(429, 40034100)]
         with self.assertLogs("orca.qq.transport", "WARNING") as logs:
             with self.assertRaises(qqbot.QQError):
                 await self.bot.send_text(PEER, "A" * 3000)
-        self.assertEqual(len(self.messages), 2)
+        self.assertEqual(len(self.messages), 1)
         joined = str(logs.output)
         self.assertIn("active message failed", joined)
         self.assertIn("40034100", joined)
@@ -632,7 +632,10 @@ class QQTests(unittest.IsolatedAsyncioTestCase):
         with big.open("wb") as stream:
             stream.truncate(qqbot.MAX_UPLOAD + 1)
         fifo = self.outbox / "fifo"
-        os.mkfifo(fifo)
+        if os.name == "nt":
+            fifo.mkdir()
+        else:
+            os.mkfifo(fifo)
         for path in (
             link,
             hard,
@@ -660,7 +663,7 @@ class QQTests(unittest.IsolatedAsyncioTestCase):
         real_open = os.open
 
         def swap_before_open(path, flags, *args, **kwargs):
-            if path == target.name and kwargs.get("dir_fd") is not None:
+            if (path == target.name and kwargs.get("dir_fd") is not None) or path == target:
                 replacement.replace(target)
             return real_open(path, flags, *args, **kwargs)
 
@@ -672,7 +675,12 @@ class QQTests(unittest.IsolatedAsyncioTestCase):
     async def test_upload_rejects_file_owned_by_another_user(self):
         target = self.root / "report.txt"
         target.write_text("report")
-        with patch("orca_im_bridge.qq.qqbot.os.getuid", return_value=target.stat().st_uid + 1):
+        ownership = (
+            patch("orca_im_bridge.attachments.windows_owned", return_value=False)
+            if os.name == "nt"
+            else patch("orca_im_bridge.qq.qqbot.os.getuid", return_value=target.stat().st_uid + 1)
+        )
+        with ownership:
             with self.assertRaisesRegex(qqbot.QQError, "owner"):
                 await self.bot.send_file(PEER, str(target))
         self.assertEqual(self.uploads, [])
@@ -695,7 +703,8 @@ class QQTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(second.name.endswith("-a.png"))
         self.assertNotEqual(first, second)
         self.assertEqual(first.read_bytes(), b"abc")
-        self.assertEqual(first.stat().st_mode & 0o777, 0o600)
+        if os.name != "nt":
+            self.assertEqual(first.stat().st_mode & 0o777, 0o600)
 
     async def test_stream_limit_and_redirect_cleanup(self):
         with patch("orca_im_bridge.qq.qqbot.MAX_DOWNLOAD", 6):
@@ -746,7 +755,7 @@ class QQTests(unittest.IsolatedAsyncioTestCase):
             await resolver.close()
 
     async def test_cdn_resolver_allows_only_fake_ip_range_exception(self):
-        resolver = qqbot.PublicResolver()
+        resolver = qqbot.PublicResolver(True)
         self.addAsyncCleanup(resolver.close)
         allowed = (
             "198.18.0.0",
@@ -858,7 +867,8 @@ class QQTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual([path.suffix for path in files], [".xlsx", ".docx", ".pdf"])
         self.assertTrue(files[0].name.endswith("财务 表.xlsx"))
         self.assertEqual([path.read_bytes() for path in files], [b"xlsx-stub", b"docx-stub", b"%PDF-stub"])
-        self.assertTrue(all(path.parent.stat().st_mode & 0o777 == 0o700 for path in files))
+        if os.name != "nt":
+            self.assertTrue(all(path.parent.stat().st_mode & 0o777 == 0o700 for path in files))
 
     async def test_attachment_file_cdn_is_an_exact_host(self):
         valid = qqbot._attachment_url("https://GROUPTALK.C2C.QQ.COM:443/download/file?sig=a")
@@ -1007,6 +1017,7 @@ class QQTests(unittest.IsolatedAsyncioTestCase):
         }
         connector = self.bot._cdn.connector
         real_dial = connector._wrap_create_connection
+        self.bot._resolver.allow_fake_ip = True
         fake_ip = "198.18.14.83"
         row = {
             "hostname": host,
@@ -1071,6 +1082,7 @@ class QQTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_cdn_connector_uses_validated_fake_ip_for_dial(self):
         host = "grouptalk.c2c.qq.com"
+        self.bot._resolver.allow_fake_ip = True
         fake_ip = "198.18.14.83"
         row = {
             "hostname": host,
@@ -1212,11 +1224,17 @@ class QQTests(unittest.IsolatedAsyncioTestCase):
     async def test_state_and_config_permissions_and_policy(self):
         path = self.state / "config.json"
         qqbot.atomic_json_write(path, CONFIG)
-        self.assertEqual(path.stat().st_mode & 0o777, 0o600)
+        if os.name != "nt":
+            self.assertEqual(path.stat().st_mode & 0o777, 0o600)
         self.assertEqual(qqbot.load_config(path), CONFIG)
-        path.chmod(0o644)
-        with self.assertRaises(ValueError):
-            qqbot.load_config(path)
+        if os.name != "nt":
+            path.chmod(0o644)
+            with self.assertRaises(ValueError):
+                qqbot.load_config(path)
+        else:
+            from orca_im_bridge.privacy import windows_owned
+
+            self.assertTrue(windows_owned(path))
         qqbot.atomic_json_write(path, {**CONFIG, "dm_policy": "open"})
         with self.assertRaises(ValueError):
             qqbot.load_config(path)

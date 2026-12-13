@@ -1,63 +1,73 @@
-# Agent setup · 给当前 Orca Bot 的接入手册
+# Agent setup · 当前 Orca Bot 一句话接入
 
-Use the owner's language. Connect only the requested channel for the current Bot on a local Mac. Run the steps yourself except phone confirmation and secure secret entry. Never publish credentials, login links, QR images, raw configuration or logs.
+Use the owner's language. Install only the channel they requested, in their interactive macOS or Windows session. Never send a QR code, link, secret, raw config or log to a model or chat. The owner must confirm the WeChat login on their phone or supply QQ credentials locally.
 
-## 1 识别与准备 / Preflight
+## 1. 识别与准备 / Preflight
 
-用户已要求安装时，按下列步骤执行。仅在 macOS 当前图形登录用户下操作，Orca 必须运行。不要使用 sudo，不改其他服务。先确认用户选择了微信或 QQ。发现已有同通道连接、非本项目 Skill 或正在运行的其他桥接时，保留原状，说明冲突，避免重复轮询、覆盖或抢占。
+确认 Orca 已运行。不要使用管理员权限。若当前账户已有同通道桥接在轮询，先说明冲突，保留原服务。使用 Bot home 外的持久目录。已存在的仓库先核对来源，不重置、不覆盖。检查安装脚本后再执行。在同一终端保留工作路径，或在新的终端先切回该目录。
 
-Use a persistent directory outside Bot home. If a checkout exists, verify its origin and use the trusted local version. Do not reset, overwrite or auto-update existing files. Inspect installation scripts before running them. Stop on failure.
+**macOS**
 
 ```sh
 set -e
 umask 077
-root="$HOME/.local/share/orca-im-bridge"
+root="$HOME/.local/share/orca-im-bridge/app"
 if [ ! -e "$root" ]; then
-  mkdir -p "$HOME/.local/share"
+  mkdir -p "$(dirname "$root")"
   git clone https://github.com/less55093-collab/orca-im-bridge.git "$root"
 fi
 cd "$root"
 git remote get-url origin
 ```
 
-核对来源后执行。若在多个终端操作，每次先回到上述目录。无法找到可用 Python 时，说明需 Python 3.10+。不要自行替换系统 Python。
-
 ```sh
-cd "$HOME/.local/share/orca-im-bridge"
 ./scripts/install_macos.sh
 ./bin/orca-im discover --json
 ```
 
-Check the returned Bot name, local home and worktree against the requesting Bot. If the CLI lost its Bot context, use `--bot 'NAME'` consistently, based on the known current Bot. If ambiguous, ask which Bot. Never ask the user to copy a workspace ID. Default data lives at `<bot_home>/im-bridge/<channel>`. Existing managed installations should be checked with the controller's `status` before doing any setup.
+**Windows 11 · PowerShell**
 
-## 2A 个人微信 / WeChat
-
-先告诉用户“请在 Mac 弹出的二维码上用微信扫码并在手机确认，随后私聊发送 /status”。在本机私密终端运行下面的长命令，保持它运行至确认或超时。不要把终端二维码、链接或截图贴进聊天。二维码由本地生成，预览未打开时直接在本机打开数据目录内的 `state/login-qr.png`。刷新后重新打开同一路径。
-
-```sh
-./bin/orca-im setup weixin --open-qr --install-service --install-skill --send-test
+```powershell
+$root = Join-Path $env:LOCALAPPDATA 'orca-im-bridge-source'
+if (!(Test-Path -LiteralPath $root)) {
+    git clone https://github.com/less55093-collab/orca-im-bridge.git $root
+    if ($LASTEXITCODE) { throw 'Clone failed' }
+}
+Set-Location -LiteralPath $root
+git remote get-url origin
 ```
 
-Keep the process alive while the user scans and confirms. Login can take eight minutes. After success verify status and test delivery. If the proactive test alone fails, ask the owner to send a DM first, then retry only the test with `./bin/orca-im weixin send --text '✅ 已成功接入 Orca Bot'`. Avoid duplicate login. For expired credentials use `./bin/orca-im weixin login --open-qr` and `./bin/orca-im service restart weixin`.
-
-## 2B QQ 官方机器人 / QQ
-
-确认 QQ 开放平台机器人已启用单聊事件，主人在允许使用该机器人的范围内。优先让用户提供 AppID 和自己的 OpenID。AppSecret 由用户保存在仅本人可读的本机文件，提供路径即可。也可使用已经注入当前进程的环境变量名或让用户在自己的终端用 `--prompt-secret` 输入。绝不要求用户在聊天、命令行参数或脚本里写出密钥。
-
-```sh
-./bin/orca-im setup qq --app-id "$APP_ID" --app-secret-file "$SECRET_PATH" --openid "$OWNER_OPENID" --install-service --install-skill
+```powershell
+.\scripts\install_windows.ps1
+.\bin\orca-im.cmd discover --json
 ```
 
-Replace the variables with verified nonempty values. Alternatively pass `--app-secret-env QQ_APP_SECRET` instead of the file option. If no OpenID is known, explain that the first DM sender controls the Bot. Only omit `--openid` after the owner confirms exclusive private access. Ask them to send `/status` immediately. Check that `waiting_for_first_dm` clears and the masked peer matches. Stop the service on an unexpected binding. Never erase an existing binding automatically.
+Check exit codes. If Python or Orca is missing, use `ORCA_IM_PYTHON` or `ORCA_IM_ORCA_BIN` with a trusted executable. Never weaken machine-wide execution policy. Verify the discovered Bot, home and worktree. If needed add `--bot 'NAME'` after the channel, e.g. `setup weixin --bot 'Demo'`. No manual UUIDs. Check for an existing private configuration before starting. On both systems the default suffix is `orca-im-bridge/<bot-slug>/<channel>` under `~/Library/Application Support` (macOS) or `%LOCALAPPDATA%` (Windows). Linux foreground default is `~/.local/share` plus that suffix.
 
-## 3 验收与退出 / Verify and roll back
+Below, `orca-im` means `./bin/orca-im` on macOS and `.\bin\orca-im.cmd` on Windows. If a skill is unmanaged, preserve it and omit `--install-skill`. If a service points elsewhere, stop and explain the conflict. Never remove data to fix a failed setup.
 
-```sh
-channel=weixin  # use qq for QQ
-./bin/orca-im service status "$channel"
-./bin/orca-im "$channel" status
+## 2A. 微信 / WeChat
+
+1. 在 Agent 终端工具中选择后台运行，保留任务 ID，超时至少 10 分钟，建议 15 分钟。没有后台模式时，用 `orca terminal create` 创建独立终端，再在其中切到仓库运行下列命令。不要把输出转发进聊天，勿开启 `--print-link`。
+2. 看到 `PNG:` 路径后立即提醒主人“请用微信扫描电脑弹窗中的二维码并在手机确认，随后私聊发送 /status”。仅在电脑本地打开图片。预览失败或码过期时重新打开同一文件 `state/login-qr.png`，不要读取图像内容。
+3. 继续等待**同一任务**结束。登录最长约 8 分钟。确认进程已超时或中断后才用原命令续跑。已保存且匹配的凭据会自动复用。不要同时发起第二次登录。
+
+```text
+orca-im setup weixin --open-qr --install-service --install-skill --send-test
 ```
 
-确认 LaunchAgent 已加载、控制端可用、手机 `/status` 有回复，再让主人发一条普通消息验证完整链路。汇报通道、Bot、已验证步骤、仍待确认步骤和本机快捷命令路径。不把“进程已加载”当作“已收到消息”。不要在未授权情况下发送其他消息。
+Run in the background with a 15-minute timeout. Prompt the owner as soon as the preview opens, then wait for the same job. A first login may have no context token. A successful exit with a `/status` hint means the daemon is ready but the test message was not delivered. After the owner sends `/status`, retry only `orca-im weixin send --text '✅ 已成功接入 Orca Bot'` if necessary. For an expired session (`-14`), stop this service, run `orca-im weixin login --open-qr` and start it again.
 
-Check `logs/bridge.log` and `logs/bridge.error.log` locally if needed. Fix access modes only on this installation. If the current Bot has an unmanaged skill, preserve it and skip `--install-skill`. For a requested rollback run `./bin/orca-im service uninstall "$channel"`. Keep data, credentials and skills unless the owner explicitly requests their removal. Never unload unrelated labels.
+## 2B. QQ 官方机器人 / QQ
+
+确认 QQ 已启用单聊事件并允许主人使用。优先使用主人确认的 AppID 和 OpenID。让主人在本机私有文件中保存 AppSecret，仅提供路径。也可使用已注入的环境变量名，或由主人在本人终端用 `--prompt-secret` 输入。切勿索要密钥正文或把密钥写入脚本、终端参数或聊天。
+
+```text
+orca-im setup qq --app-id 'APP_ID' --app-secret-file 'PRIVATE_FILE' --openid 'OWNER_OPENID' --install-service --install-skill
+```
+
+Substitute verified values. Alternatively use `--app-secret-env QQ_APP_SECRET`. Only omit `--openid` after confirming the owner is the sole possible sender. The first valid DM grants Bot access. Have them send `/status` immediately. Check `gateway_connected` and `app_id`, then verify `waiting_for_first_dm` clears and the masked peer matches. Stop this service on an unexpected binding without erasing the binding.
+
+## 3. 验收 / Verification
+
+Run `orca-im service status weixin` and `orca-im weixin status` (substitute `qq` for QQ). Verify a real phone reply to `/status` and one ordinary message. Distinguish a registered service, an online gateway and confirmed delivery. Inspect `logs/bridge.log` and `logs/bridge.error.log` locally. Report only the channel, Bot, verified steps, remaining checks and controller path. Use `wx-ctl` or `qq-ctl` with `.cmd` on Windows. A requested rollback uses `orca-im service uninstall weixin` or `orca-im service uninstall qq`. Preserve credentials, data, skills and unrelated services.
