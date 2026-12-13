@@ -1,0 +1,2333 @@
+"""Orca qq daemon and local controller."""
+
+from __future__ import annotations
+
+import argparse
+import asyncio
+import contextlib
+import dataclasses
+import fcntl
+import hashlib
+import json
+import logging
+import os
+import re
+import signal
+import stat
+import sys
+import time
+import uuid
+from collections import Counter
+from pathlib import Path
+from typing import Any, Dict, List, Optional, Tuple
+
+from ..attachments import read_attachment
+from ..config import ModelSpec, deadline, model_map, resolve, runtime
+from ..orca import (
+    ORCA_MISSING_AGENT_CODES,
+    _is_assistant_item,
+    _journal_text,
+    _journal_turn,
+    _native_mutation,
+    _orca_error_code,
+    native_call,
+    run_process,
+)
+from .qqbot import (
+    PASSIVE_LIMIT,
+    InboundQQMessage,
+    QQBot,
+    QQError,
+    atomic_json_write,
+    chunk_text,
+    read_json,
+    require_private,
+    safe_id,
+)
+
+
+def configure(config):
+    # One daemon / controller per process. Share the exact same paths in both.
+    global BRIDGE_DIR, STATE_DIR, CACHE_DIR, LOGS_DIR, CONFIG_PATH, SESSIONS_PATH, SOCKET_PATH
+    global ACCOUNTS_DIR, BOT_HOME, WORKTREE_ID, BOT_NAME, OWNER_NAME, ORCA_BIN, DEFAULT_MODEL_KEY
+    global MODEL_PRESETS, _PRESET_MAP, SETTINGS
+    SETTINGS = config
+    BRIDGE_DIR = Path(config["data_dir"])
+    STATE_DIR = BRIDGE_DIR / "state"
+    ACCOUNTS_DIR = STATE_DIR / "weixin" / "accounts"
+    CACHE_DIR = BRIDGE_DIR / "cache"
+    LOGS_DIR = BRIDGE_DIR / "logs"
+    CONFIG_PATH = BRIDGE_DIR / "config.json"
+    SESSIONS_PATH = STATE_DIR / "sessions.json"
+    SOCKET_PATH = STATE_DIR / "bridge.sock"
+    BOT_HOME = Path(config["bot_home"])
+    BOT_NAME = config["bot_name"]
+    OWNER_NAME = config.get("owner_name", "主人")
+    WORKTREE_ID = config["worktree_id"]
+    ORCA_BIN = config["orca_bin"]
+    MODEL_PRESETS, _PRESET_MAP = model_map(config)
+    DEFAULT_MODEL_KEY = resolve(config.get("default_model", "default"), _PRESET_MAP).key
+
+
+configure(runtime("qq"))
+
+TURN_DEBOUNCE_SECONDS = 1.2
+TURN_TIMEOUT_SECONDS = 1800.0
+TURN_POLL_SECONDS = 1.0
+INTERRUPT_TIMEOUT_SECONDS = 25.0
+INTERRUPT_POLL_SECONDS = 0.35
+WATCHER_POLL_SECONDS = 4.0
+CONTEXT_COMMAND_TIMEOUT_SECONDS = 195.0
+ORCA_CONVERSATION_COMMAND = "agentSession.conversationCommand"
+QQ_FILE_TAG_RE = re.compile(r"\[QQ_FILE:([^\]\r\n]*)\]")
+SLASH_COMMAND_RE = re.compile(r"^/[a-zA-Z][a-zA-Z0-9_-]*(?:\s|$)")
+TERMINAL_TURN_STATES = frozenset({"completed", "interrupted", "unverifiable"})
+QQ_TURN_RE = re.compile(r"^\[qq-turn:([0-9a-f]{12})\](?:\n|$)")
+NO_REPLY_SUFFIX_RE = re.compile(r"(?:\s*\n\s*NO_REPLY)+\s*$")
+IPC_LIMIT = 256 * 1024
+# Streaming delivery bounds.
+DELIVERED_ASSISTANT_ITEM_LIMIT = 200
+ATTACHMENT_CACHE_LIMIT = 200
+ASYNC_IGNORED_TURN_LIMIT = 500
+SEGMENT_SEND_ATTEMPTS = 3
+SEGMENT_RETRY_BASE_SECONDS = 0.5
+TERMINAL_DELIVERY_ROUNDS = 2
+RUNNING_RETRY_MAX_SECONDS = 30.0
+ASYNC_RETRY_MAX_SECONDS = 300.0
+RETRY_EXPONENT_CAP = 10  # Keeps 2 ** n finite whatever the failure count.
+ASYNC_MAX_ATTEMPTS = 10
+ABANDONED_ASSISTANT_ITEM_LIMIT = 200
+TERMINAL_MAX_PAGES = 20
+# QQ C2C allows PASSIVE_LIMIT passive replies per inbound message. Mid-turn
+# segments must leave this many for the final answer, and are held when the
+# passive window is about to close, so they never spend active-message quota.
+PASSIVE_RESERVE_FOR_FINAL = 1
+PASSIVE_EXPIRY_MARGIN_SECONDS = 20.0
+
+logger = logging.getLogger("orca.qq.bridge")
+
+
+@dataclasses.dataclass
+class QQTurn:
+    marker: str = dataclasses.field(default_factory=lambda: uuid.uuid4().hex[:12])
+    superseded: bool = False
+    delivering: bool = False
+    native_sid: str = ""
+    operation_id: str = ""
+    dispatch: Optional[asyncio.Task[Dict[str, Any]]] = None
+    turn_item_id: str = ""
+    opener_item_id: str = ""
+    cancel_params: Optional[Dict[str, Any]] = None
+    stop_accepted: bool = False
+    peer_id: str = ""
+    # Logical Orca session ID. sessions.json delivery state is keyed by this,
+    # never by native_sid, which changes after /clear.
+    store_sid: str = ""
+    # Raw turnScope.turnItemId -> canonical turn item ID (provider aliases).
+    resolved_scopes: Dict[str, str] = dataclasses.field(default_factory=dict)
+    # Item IDs this turn already handled (sent, NO_REPLY or empty), so a trim
+    # of the persisted list cannot replay an early segment of a long turn.
+    handled_ids: set = dataclasses.field(default_factory=set)
+    # Mid-turn segments are held to save a passive reply for the final answer.
+    passive_hold: bool = False
+
+
+def resolve_model_spec(raw: str) -> Optional[ModelSpec]:
+    return resolve(raw, _PRESET_MAP)
+
+
+async def run_orca_json(*args: str, timeout: float = 30.0, allow_error_json: bool = False) -> Dict[str, Any]:
+    return await _run_orca_process(
+        (ORCA_BIN, *args, "--json"),
+        "orca " + " ".join(args[:2]),
+        timeout,
+        allow_error_json=allow_error_json,
+    )
+
+
+async def run_orca_native_json(method, params, *, timeout=15.0):
+    return await native_call(ORCA_BIN, BOT_HOME, method, params, timeout=timeout)
+
+
+async def _run_orca_process(*args, **kwargs):
+    return await run_process(BOT_HOME, *args, **kwargs)
+
+
+def _sequence(item: Dict[str, Any]) -> int:
+    value = item.get("sequence")
+    return value if isinstance(value, int) and not isinstance(value, bool) else 0
+
+
+def _scope_id(item: Dict[str, Any]) -> str:
+    return str((item.get("turnScope") or {}).get("turnItemId") or "")
+
+
+def _is_no_reply(text: str) -> bool:
+    # NO_REPLY alone, including several NO_REPLY lines and blank lines around them.
+    lines = [line.strip() for line in (text or "").splitlines() if line.strip()]
+    return bool(lines) and all(line == "NO_REPLY" for line in lines)
+
+
+def _strip_no_reply_suffix(text: str) -> str:
+    return NO_REPLY_SUFFIX_RE.sub("", text or "").strip()
+
+
+def _is_queued(page: Dict[str, Any], operation_id: str) -> bool:
+    return any(row.get("messageId") == operation_id for row in page.get("queuedMessages") or [])
+
+
+def _qq_marker(text: str) -> str:
+    header = text.split("\n---\n", 1)[0]
+    match = QQ_TURN_RE.search(header)
+    return match[1] if match else ""
+
+
+def _is_external_wakeup(item: Dict[str, Any]) -> bool:
+    body = item.get("body") or {}
+    source = body.get("from") or {}
+    mail = source.get("orchestration") or {}
+    messages = mail.get("messages")
+    return (
+        body.get("kind") == "message"
+        and body.get("role") == "user"
+        and source.get("kind") == "agent"
+        and mail.get("message") == "mail-notice"
+        and isinstance(messages, list)
+        and bool(messages)
+        and all(
+            isinstance(row, dict) and row.get("from") not in {None, "", "qq", "qqbot", "weixin"}
+            for row in messages
+        )
+    )
+
+
+class SessionStore:
+    """Persists QQ peer models, Orca session IDs, and watcher cursors."""
+
+    def __init__(self, path: Path):
+        self.path = path
+        if path.exists() or path.is_symlink():
+            require_private(path, 0o600, stat.S_ISREG)
+        raw = read_json(path)
+        self.data: Dict[str, Any] = raw if isinstance(raw, dict) else {"peers": {}}
+        self.data.setdefault("peers", {})
+
+    def save(self) -> None:
+        atomic_json_write(self.path, self.data)
+
+    def peer(self, peer_id: str) -> Dict[str, Any]:
+        peers = self.data.setdefault("peers", {})
+        entry = peers.get(peer_id)
+        if not isinstance(entry, dict):
+            entry = {
+                "active_model": DEFAULT_MODEL_KEY,
+                "custom_specs": {},
+                "sessions": {},  # model_key -> session_id
+                "pending_handoff_from": None,  # previous session_id after model switch
+                "watcher_seen": {},  # legacy watcher cursor, kept for rollback compatibility
+                "delivered_assistant_item_ids": {},  # logical session ID -> delivered assistant item IDs
+                "assistant_delivery_initialized": {},  # logical session ID -> baselined native session ID
+                "abandoned_assistant_item_ids": {},  # logical session ID -> async items given up after retries
+            }
+            peers[peer_id] = entry
+            self.save()
+        entry.setdefault("active_model", DEFAULT_MODEL_KEY)
+        entry.setdefault("custom_specs", {})
+        entry.setdefault("sessions", {})
+        entry.setdefault("pending_handoff_from", None)
+        entry.setdefault("watcher_seen", {})
+        entry.setdefault("delivered_assistant_item_ids", {})
+        entry.setdefault("assistant_delivery_initialized", {})
+        entry.setdefault("abandoned_assistant_item_ids", {})
+        return entry
+
+    def get_active_spec(self, peer_id: str) -> ModelSpec:
+        p = self.peer(peer_id)
+        key = str(p.get("active_model") or DEFAULT_MODEL_KEY)
+        spec = resolve_model_spec(key)
+        if spec:
+            return spec
+        custom = (p.get("custom_specs") or {}).get(key)
+        if isinstance(custom, dict):
+            return ModelSpec(
+                key=key,
+                agent=custom["agent"],
+                model=custom["model"],
+                effort=custom.get("effort"),
+                label=custom.get("label", key),
+            )
+        return _PRESET_MAP[DEFAULT_MODEL_KEY]
+
+    def set_active_spec(self, peer_id: str, spec: ModelSpec) -> None:
+        p = self.peer(peer_id)
+        p["active_model"] = spec.key
+        if spec.key.lower() not in _PRESET_MAP:
+            p.setdefault("custom_specs", {})[spec.key] = {
+                "agent": spec.agent,
+                "model": spec.model,
+                "effort": spec.effort,
+                "label": spec.label,
+            }
+        self.save()
+
+
+def _hash_text(text: str) -> str:
+    return hashlib.sha256((text or "").strip().encode("utf-8")).hexdigest()
+
+
+class OrcaQQBridge:
+    def __init__(self, config: Dict[str, Any]):
+        self.account_id = config["app_id"]
+        self.store = SessionStore(SESSIONS_PATH)
+        self.qq = QQBot(config, CACHE_DIR, STATE_DIR, self.on_qq_message)
+        self._peer_locks: Dict[str, asyncio.Lock] = {}
+        self._busy_peers: set[str] = set()
+        self._active_turns: Counter[str] = Counter()
+        self._delivery_locks: Dict[str, asyncio.Lock] = {}
+        self._recent_deliveries: Dict[Tuple[str, str, str], Tuple[str, float]] = {}
+        # (store_sid, item_id) -> attachment paths already sent for that item.
+        self._attachment_delivery: Dict[Tuple[str, str], set[str]] = {}
+        # (store_sid, item_id) -> (failures, monotonic time of next attempt).
+        self._async_retry: Dict[Tuple[str, str], Tuple[int, float]] = {}
+        # (native_sid, turn_item_id) of completed turns the watcher never delivers.
+        self._async_ignored_turns: set[Tuple[str, str]] = set()
+        # native_sid -> raw turnScope ID -> canonical turn item ID.
+        self._async_scope_cache: Dict[str, Dict[str, str]] = {}
+        self._debounce_batches: Dict[str, List[InboundQQMessage]] = {}
+        self._debounce_tasks: Dict[str, asyncio.Task[None]] = {}
+        self._foreground: Dict[str, Tuple[QQTurn, asyncio.Task[None]]] = {}
+        self._pending_orca: Dict[Tuple[str, str], QQTurn] = {}
+        self._interrupt_tasks: Dict[Tuple[str, str], asyncio.Task[None]] = {}
+        self._turn_tasks: set[asyncio.Task[Any]] = set()
+        self._ipc_server: Optional[asyncio.AbstractServer] = None
+        self._ipc_clients: set[asyncio.Task[Any]] = set()
+        self._switching: Counter[str] = Counter()
+        self._watcher_task: Optional[asyncio.Task[None]] = None
+        self._lock_fd: int | None = None
+        self._running = False
+        self._stopping = False
+
+    def _peer_lock(self, peer_id: str) -> asyncio.Lock:
+        if peer_id not in self._peer_locks:
+            self._peer_locks[peer_id] = asyncio.Lock()
+        return self._peer_locks[peer_id]
+
+    def _release_active_turn(self, session_id: str) -> None:
+        self._active_turns[session_id] -= 1
+        if self._active_turns[session_id] <= 0:
+            del self._active_turns[session_id]
+
+    def _track_turn_task(self, task: asyncio.Task[Any]) -> None:
+        self._turn_tasks.add(task)
+
+        def finished(completed: asyncio.Task[Any]) -> None:
+            self._turn_tasks.discard(completed)
+            if not completed.cancelled() and (error := completed.exception()) is not None:
+                logger.debug("QQ background task %s failed: %s", completed.get_name(), type(error).__name__)
+
+        task.add_done_callback(finished)
+
+    async def start(self) -> None:
+        require_private(STATE_DIR, 0o700, stat.S_ISDIR)
+        for directory in (CACHE_DIR, LOGS_DIR):
+            directory.mkdir(mode=0o700, exist_ok=True)
+            require_private(directory, 0o700, stat.S_ISDIR)
+
+        fd = os.open(STATE_DIR / "bridge.lock", os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError:
+            os.close(fd)
+            raise RuntimeError("QQ bridge already running or lock unavailable") from None
+        self._lock_fd = fd
+        try:
+            try:
+                require_private(SOCKET_PATH, 0o600, stat.S_ISSOCK)
+                SOCKET_PATH.unlink()
+            except FileNotFoundError:
+                pass
+            self._ipc_server = await asyncio.start_unix_server(
+                self._handle_ipc_client,
+                path=str(SOCKET_PATH),
+                start_serving=False,
+                limit=IPC_LIMIT,
+            )
+            SOCKET_PATH.chmod(0o600)
+            require_private(SOCKET_PATH, 0o600, stat.S_ISSOCK)
+            await self._ipc_server.start_serving()
+            self._stopping = False
+            self._running = True
+            await self.qq.start()
+            self._watcher_task = asyncio.create_task(self._async_session_watcher(), name="qq-session-watcher")
+            logger.info("QQ bridge started")
+        except BaseException:
+            await self.stop()
+            raise
+
+    async def stop(self) -> None:
+        self._stopping = True
+        self._running = False
+        try:
+            if self._ipc_server:
+                self._ipc_server.close()
+                await self._ipc_server.wait_closed()
+                self._ipc_server = None
+                SOCKET_PATH.unlink(missing_ok=True)
+            tasks = self._turn_tasks | self._ipc_clients
+            if self._watcher_task is not None:
+                tasks.add(self._watcher_task)
+            for task in tasks:
+                task.cancel()
+            await asyncio.gather(*tasks, return_exceptions=True)
+            await self.qq.stop()
+        finally:
+            if self._lock_fd is not None:
+                os.close(self._lock_fd)
+                self._lock_fd = None
+        logger.info("QQ bridge stopped")
+
+    # --- Orca Session Helpers ---
+
+    async def _session_is_alive(self, session_id: str) -> bool:
+        if not session_id:
+            return False
+        try:
+            chats_resp = await run_orca_json("bot", "chats", "--bot", BOT_NAME, "--all")
+            chats = (chats_resp.get("result") or {}).get("chats")
+            if chats_resp.get("ok") is not True or not isinstance(chats, list):
+                raise RuntimeError("Could not list Orca chats")
+            for ch in chats:
+                if ch.get("id") == session_id:
+                    return not bool(ch.get("closed"))
+            resp = await run_orca_json(
+                "agent", "show", f"orca_session_id:{session_id}", allow_error_json=True
+            )
+            result = resp.get("result") or {}
+            if resp.get("ok") and result.get("orcaSessionId") == session_id:
+                return not result.get("closed") and result.get("kind") == "chat"
+            if _orca_error_code(resp) in ORCA_MISSING_AGENT_CODES:
+                return False
+            raise RuntimeError("Orca did not confirm chat availability")
+        except Exception:
+            raise RuntimeError("Could not verify existing QQ Orca chat") from None
+
+    async def _get_session_show(self, session_id: str) -> Tuple[str, int]:
+        resp = await run_orca_json("agent", "show", f"orca_session_id:{session_id}", allow_error_json=True)
+        if _orca_error_code(resp) in ORCA_MISSING_AGENT_CODES:
+            return "missing", 0
+        res = resp.get("result") or {}
+        if resp.get("ok") is not True or res.get("orcaSessionId") != session_id:
+            raise RuntimeError("Orca did not confirm chat status")
+        places = res.get("places") or []
+        if not places:
+            return ("idle" if res.get("orcaSessionId") else "missing"), 0
+        place = places[0]
+        return str(place.get("state") or "unknown"), int(place.get("updatedAt") or 0)
+
+    def _native_session_id(self, sid: str, target: Dict[str, Any]) -> str:
+        if target.get("kind") != "chat" or target.get("orcaSessionId") != sid:
+            raise RuntimeError("无法确认当前 Orca 会话。请在 Orca 核对会话后重试。")
+        places = target.get("places") or []
+        if not places:
+            return sid
+        pane_key = str(places[0].get("paneKey") or "")
+        match = re.fullmatch(r"structured-agent-session-(.+):[0-9a-f-]{36}", pane_key)
+        if not match:
+            raise RuntimeError("无法确认当前 Orca 会话地址，请在 Orca 打开该会话后重试。")
+        return match[1]
+
+    async def _resolve_native_session(self, sid: str) -> str:
+        show = await run_orca_json("agent", "show", f"orca_session_id:{sid}")
+        return self._native_session_id(sid, show.get("result") or {})
+
+    async def _read_session_entries(
+        self, session_id: str, limit: int = 40
+    ) -> Tuple[str, List[Dict[str, Any]]]:
+        resp = await run_orca_json("agent", "read", f"orca_session_id:{session_id}", "--limit", str(limit))
+        res = resp.get("result") or {}
+        return str(res.get("state") or "unknown"), list(res.get("entries") or [])
+
+    async def _build_recent_context_snippet(self, session_id: str, max_messages: int = 6) -> str:
+        try:
+            _, entries = await self._read_session_entries(session_id, limit=30)
+        except Exception:
+            return ""
+        msgs = [
+            e
+            for e in entries
+            if e.get("kind") == "message"
+            and e.get("role") in {"user", "assistant"}
+            and str(e.get("text") or "").strip()
+        ]
+        if not msgs:
+            return ""
+        tail = msgs[-max_messages:]
+        lines: List[str] = []
+        for m in tail:
+            role_label = OWNER_NAME if m.get("role") == "user" else BOT_NAME
+            txt = str(m.get("text") or "").strip()
+            # Strip bridge envelope header if present
+            if _qq_marker(txt) and "---\n" in txt:
+                txt = txt.split("---\n", 1)[-1].strip()
+            if len(txt) > 350:
+                txt = txt[:350] + "..."
+            lines.append(f"- {role_label}: {txt}")
+        return "\n".join(lines)
+
+    async def _create_session(self, spec: ModelSpec) -> str:
+        cmd = [
+            "agent",
+            "launch",
+            "--agent",
+            spec.agent,
+            "--worktree",
+            WORKTREE_ID,
+            "--surface",
+            "chat",
+        ]
+        if spec.model:
+            cmd.extend(["--model", spec.model])
+        if spec.effort:
+            cmd.extend(["--effort", spec.effort])
+        resp = await run_orca_json(*cmd, timeout=45.0)
+        outcome = (resp.get("result") or {}).get("outcome") or {}
+        sid = str(outcome.get("sessionId") or "").strip()
+        if not sid:
+            raise RuntimeError("Orca agent launch returned no session ID")
+        chat_title = f"QQ · {BOT_NAME} ({spec.label})"
+        try:
+            await run_orca_json("chat", "rename", "--session", sid, "--name", chat_title)
+        except Exception:
+            logger.warning("Could not set QQ Orca conversation title")
+        logger.info("Created new Orca Bot session %s (%s)", sid, chat_title)
+        return sid
+
+    async def ensure_peer_session(self, peer_id: str) -> Tuple[str, ModelSpec, bool]:
+        peer = self.store.peer(peer_id)
+        spec = self.store.get_active_spec(peer_id)
+        sid = peer["sessions"].get(spec.key, "")
+        if sid and await self._session_is_alive(sid):
+            return sid, spec, False
+        return await self._select_session(peer_id, spec, force_new=True, handoff=False)
+
+    async def _select_session(
+        self,
+        peer_id: str,
+        spec: ModelSpec,
+        *,
+        force_new: bool,
+        handoff: bool,
+    ) -> Tuple[str, ModelSpec, bool]:
+        peer = self.store.peer(peer_id)
+        previous = peer["sessions"].get(self.store.get_active_spec(peer_id).key)
+        sid = peer["sessions"].get(spec.key, "")
+        created = force_new or not sid or not await self._session_is_alive(sid)
+        if created:
+            sid = await self._create_session(spec)
+        if created:
+            previous_for_model = peer["sessions"].get(spec.key)
+            if previous_for_model:
+                peer["watcher_seen"].pop(previous_for_model, None)
+                peer["delivered_assistant_item_ids"].pop(previous_for_model, None)
+                peer["assistant_delivery_initialized"].pop(previous_for_model, None)
+                peer["abandoned_assistant_item_ids"].pop(previous_for_model, None)
+        peer["sessions"][spec.key] = sid
+        if force_new:
+            peer["pending_handoff_from"] = None
+        elif handoff and previous and previous != sid:
+            peer["pending_handoff_from"] = previous
+        self.store.set_active_spec(peer_id, spec)
+        return sid, spec, created
+
+    def _supersede_foreground(self, peer_id: str) -> None:
+        foreground = self._foreground.get(peer_id)
+        if not foreground:
+            return
+        turn, task = foreground
+        if turn.superseded or task.done():
+            return
+        turn.superseded = True
+        key = (peer_id, turn.native_sid)
+        if self._pending_orca.get(key) is turn and key not in self._interrupt_tasks:
+            self._start_interrupt(key, turn)
+        if not turn.delivering:
+            task.cancel()
+
+    async def _switch_model(self, peer_id: str, spec: ModelSpec, *, force_new=False):
+        self._switching[peer_id] += 1
+        try:
+            if force_new or spec.key != self.store.get_active_spec(peer_id).key:
+                self._supersede_foreground(peer_id)
+            async with self._peer_lock(peer_id):
+                return await self._select_session(peer_id, spec, force_new=force_new, handoff=True)
+        finally:
+            self._switching[peer_id] -= 1
+            if not self._switching[peer_id]:
+                del self._switching[peer_id]
+
+    async def _status_for(self, peer_id: str) -> dict:
+        peer = self.store.peer(peer_id)
+        spec = self.store.get_active_spec(peer_id)
+        sid = peer["sessions"].get(spec.key, "")
+        state, _ = await self._get_session_show(sid) if sid else ("none", 0)
+        if sid in self._active_turns:
+            state = "working"
+        return {
+            "ok": True,
+            "app_id": self.account_id,
+            "peer": safe_id(peer_id),
+            "active_model": spec.key,
+            "model_label": spec.label,
+            "session_id": sid,
+            "session_state": state,
+            "gateway_connected": self.qq.connected,
+        }
+
+    # --- QQ commands ---
+
+    def _format_models_help(self, current_sid: str, spec: ModelSpec) -> str:
+        session = f"{current_sid[:8]}…" if current_sid else "尚未创建"
+        lines = [
+            "🤖 **Bot QQ专属会话 · 模型与指令**",
+            f"- **当前模型**：`{spec.key}` — {spec.label}",
+            f"- **Orca 会话**：{session}",
+            "",
+            "**常用切换指令**（发 `/model 名称` 或 `/m 名称`）：",
+            *(
+                f"- {item.key} — {item.label} ({', '.join(item.aliases) or item.agent})"
+                for item in MODEL_PRESETS
+            ),
+            "- 自定义：`agent:model[:effort]`",
+            "",
+            "**会话管理**：",
+            "- `/compact [说明]`：压缩当前会话上下文，说明仅在当前代理支持时可用",
+            "- `/clear`：原地清空当前会话上下文，保留当前模型和 Orca 会话 ID，无参数",
+            "- `/new [模型名] [首句]`：新建空白会话，可指定模型并附首句提问",
+            "- `/status`：查看当前会话运行状态",
+        ]
+        return "\n".join(lines)
+
+    async def _try_handle_slash_command(self, event: InboundQQMessage) -> bool:
+        raw = (event.text or "").strip()
+        if not raw.startswith("/") or event.media_paths:
+            return False
+        parts = raw.split(None, 2)
+        cmd = parts[0].lower()
+        peer_id = event.chat_id
+
+        if cmd in {"/compact", "/clear"}:
+            instructions = raw[len(parts[0]) :].strip()
+            result = await self._run_context_command(peer_id, cmd[1:], instructions)
+            await self.qq.send_text(peer_id, result.get("message") or result["error"])
+            return True
+
+        if cmd in {"/help", "/start"} or cmd in {"/model", "/models", "/m"} and len(parts) == 1:
+            spec = self.store.get_active_spec(peer_id)
+            sid = self.store.peer(peer_id)["sessions"].get(spec.key, "")
+            await self.qq.send_text(peer_id, self._format_models_help(sid, spec))
+            return True
+
+        if cmd == "/status":
+            status = await self._status_for(peer_id)
+            msg = (
+                "📡 Bot QQ 网关状态\n"
+                f"- 状态：{status['session_state']}\n"
+                f"- 模型：{status['active_model']} ({status['model_label']})\n"
+                f"- Orca 会话：{status['session_id'] or '尚未创建'}"
+            )
+            await self.qq.send_text(peer_id, msg)
+            return True
+
+        if cmd in {"/model", "/models", "/m", "/new", "/reset"}:
+            force_new = cmd in {"/new", "/reset"}
+            spec = resolve_model_spec(parts[1]) if len(parts) > 1 else self.store.get_active_spec(peer_id)
+            if spec is None:
+                await self.qq.send_text(peer_id, "⚠️ 未识别的模型，请发送 /model 查看可用列表。")
+                return True
+            sid, _, created = await self._switch_model(peer_id, spec, force_new=force_new)
+            if len(parts) >= 3 and parts[2].strip():
+                await self._enqueue_turn(dataclasses.replace(event, text=parts[2].strip()), interrupt=False)
+            verb = "新建会话" if force_new else "已切换模型"
+            await self.qq.send_text(
+                peer_id,
+                f"✅ {verb}：{spec.label} ({spec.key})\n"
+                f"- 会话：{sid[:8]}…（{'新建' if created else '复用'}）",
+            )
+            return True
+
+        return False
+
+    async def _run_context_command(
+        self,
+        peer_id: str,
+        command: str,
+        instructions: str = "",
+    ) -> Dict[str, Any]:
+        if command == "clear" and instructions:
+            return {"ok": False, "error": "请直接发送 `/clear`（无参数）。需要指定模型时可用 `/new 模型名`。"}
+
+        lock = self._peer_lock(peer_id)
+        busy_message = f"当前会话仍在执行中，请等本轮回复完成后再发 `/{command}`。"
+        if peer_id in self._busy_peers or self._debounce_batches.get(peer_id):
+            return {"ok": False, "error": busy_message}
+
+        async with lock, contextlib.AsyncExitStack() as cleanup:
+            if peer_id in self._busy_peers or self._debounce_batches.get(peer_id):
+                return {"ok": False, "error": busy_message}
+            self._busy_peers.add(peer_id)
+            cleanup.callback(self._busy_peers.discard, peer_id)
+            peer = self.store.peer(peer_id)
+            spec = self.store.get_active_spec(peer_id)
+            sid = str(peer["sessions"].get(spec.key) or "").strip()
+            if not sid:
+                return {"ok": False, "error": "当前模型还没有绑定会话。请先发送一条消息或使用 `/new`。"}
+            if sid in self._active_turns:
+                return {"ok": False, "error": busy_message}
+
+            try:
+                show = await run_orca_json("agent", "show", f"orca_session_id:{sid}")
+                target = show.get("result") or {}
+                if target.get("kind") != "chat" or target.get("orcaSessionId") != sid:
+                    return {"ok": False, "error": "无法确认当前 Orca 会话。请在 Orca 核对会话后重试。"}
+                places = target.get("places") or []
+                if any(place.get("state") == "working" for place in places):
+                    return {"ok": False, "error": busy_message}
+                # The pane address names the current conversation, including successors of old clears.
+                native_sid = self._native_session_id(sid, target)
+                if (peer_id, native_sid) in self._pending_orca:
+                    return {
+                        "ok": False,
+                        "error": f"上一轮消息还在等待确认，请先发新消息重试或使用 `/new` 切换会话，再发 `/{command}`。",
+                    }
+                page = await self._context_journal_page(native_sid, limit=1)
+                if page.get("working") or page.get("actionablePromptIds") or page.get("queuedMessages"):
+                    return {"ok": False, "error": busy_message}
+                fence = page.get("fence")
+                if type(fence) is not int or fence <= 0:
+                    return {
+                        "ok": False,
+                        "error": "无法确认当前 Orca 会话的运行版本，请在 Orca 打开该会话后重试。",
+                    }
+                options = await run_orca_native_json("agentSession.options", {"sessionId": native_sid})
+                if command not in (options.get("conversationCommands") or []):
+                    return {"ok": False, "error": f"当前代理不支持 `/{command}`。"}
+                if instructions and options.get("compactInstructions") is not True:
+                    return {
+                        "ok": False,
+                        "error": "当前代理支持 `/compact`，但不支持附带说明。请直接发送 `/compact`。",
+                    }
+            except Exception:
+                return {"ok": False, "error": "无法检查 Orca 会话状态。"}
+
+            self._active_turns[sid] += 1
+            fields = {"command": command}
+            if instructions:
+                fields["instructions"] = instructions
+            params = _native_mutation(ORCA_CONVERSATION_COMMAND, native_sid, fence, fields)
+            operation_id = params["envelope"]["clientOperationId"]
+            try:
+                async with deadline(CONTEXT_COMMAND_TIMEOUT_SECONDS):
+                    reply = await run_orca_native_json(
+                        ORCA_CONVERSATION_COMMAND,
+                        params,
+                        timeout=CONTEXT_COMMAND_TIMEOUT_SECONDS,
+                    )
+                    value = reply.get("value") or {}
+                    if reply.get("ok") is not True:
+                        return {"ok": False, "error": f"Orca 未接受 `/{command}`。"}
+                    if (
+                        value.get("error")
+                        or value.get("state") != "completed"
+                        or value.get("command") != command
+                    ):
+                        return {"ok": False, "error": f"Orca 未确认 `/{command}` 完成。"}
+                    if command == "compact":
+                        result = await self._wait_for_native_compaction(native_sid, operation_id)
+                    else:
+                        if peer["sessions"].get(self.store.get_active_spec(peer_id).key) == sid:
+                            peer["pending_handoff_from"] = None
+                        peer["watcher_seen"][sid] = {"native_sid": native_sid, "item_id": ""}
+                        await self._baseline_after_clear(peer, sid)
+                        self.store.save()
+                        result = {
+                            "ok": True,
+                            "message": "已清空当前会话上下文，模型和 Orca 会话 ID 保持不变。",
+                        }
+                    return {"session_id": sid, **result}
+            except TimeoutError:
+                return {
+                    "ok": False,
+                    "error": f"等待 `/{command}` 超时，Orca 尚未确认结果。请在 Orca 核对后再试。",
+                }
+            except Exception:
+                return {"ok": False, "error": f"无法确认 `/{command}` 的结果。"}
+            finally:
+                self._release_active_turn(sid)
+
+    async def _baseline_after_clear(self, peer: Dict[str, Any], store_sid: str) -> None:
+        # /clear moves the logical chat to a successor native conversation.
+        # Resolve it through the logical ID and read only the successor, so
+        # nothing visible there at the switch is ever replayed to QQ.
+        try:
+            native_sid = await self._resolve_native_session(store_sid)
+            page = await self._context_journal_page(native_sid, limit=100)
+            await self._ensure_delivery_baseline(
+                peer,
+                store_sid,
+                native_sid,
+                page.get("items") or [],
+                latest=page.get("latestTurn"),
+                force=True,
+            )
+        except Exception as exc:
+            # The watcher baselines the successor on first sight instead.
+            logger.warning("Could not baseline QQ chat after /clear (%s)", type(exc).__name__)
+
+    async def _context_journal_page(
+        self,
+        sid: str,
+        *,
+        limit: int,
+        before: Optional[Dict[str, Any]] = None,
+    ) -> Dict[str, Any]:
+        params = {"sessionId": sid, "direction": "tail", "limit": limit}
+        if before is not None:
+            params.update(direction="before", cursor=before)
+        result = await run_orca_native_json(
+            "agentSession.history",
+            params,
+        )
+        page = result.get("page")
+        if result.get("ok") is not True or not isinstance(page, dict) or page.get("sessionId") != sid:
+            raise RuntimeError("Orca 未返回当前会话的有效记录。")
+        return page
+
+    async def _wait_for_native_compaction(self, sid: str, operation_id: str) -> Dict[str, Any]:
+        # The RPC's completed state is handover. Check the matching journal turn for completion.
+        item_id = f"orca:command-turn%3A{operation_id}"
+        while True:
+            result = await run_orca_native_json("agentSession.item", {"sessionId": sid, "itemId": item_id})
+            # Orca returns a successful response with item: null until the journal row is visible.
+            turn = (result.get("item") or {}).get("body") or {}
+            if turn.get("turnId") == f"compact:{operation_id}" and turn.get("state") != "running":
+                break
+            await asyncio.sleep(2.0)
+
+        page = await self._context_journal_page(sid, limit=40)
+        for item in reversed(page.get("items") or []):
+            if (item.get("turnScope") or {}).get("turnItemId") != item_id:
+                continue
+            body = item.get("body") or {}
+            if body.get("presentation") == "compaction-skipped":
+                return {"ok": True, "message": "Orca 跳过了压缩，当前会话无需压缩。", "skipped": True}
+            if body.get("presentation") == "compaction" and turn.get("outcome") == "success":
+                return {"ok": True, "message": "已压缩当前会话上下文。"}
+            if body.get("tone") == "error" and body.get("text"):
+                return {"ok": False, "error": "Orca 压缩失败，请在 Orca 查看详情。"}
+        if turn.get("outcome") == "cancellation":
+            return {"ok": False, "error": "Orca 压缩已取消。"}
+        return {"ok": False, "error": "Orca 未提供压缩成功的记录，请在 Orca 查看本次压缩结果。"}
+
+    # --- Inbound Debounce & Turn Execution ---
+
+    async def on_qq_message(self, event: InboundQQMessage) -> None:
+        if self._stopping or not self.qq.allowed(event.chat_id):
+            return
+        try:
+            if await self._try_handle_slash_command(event):
+                return
+        except Exception as error:
+            logger.warning("QQ command failed for %s (%s)", safe_id(event.chat_id), type(error).__name__)
+            if not isinstance(error, QQError):
+                with contextlib.suppress(QQError):
+                    await self.qq.send_text(event.chat_id, "⚠️ QQ 指令执行失败，请在 Orca 核对会话。")
+            return
+        is_slash_command = SLASH_COMMAND_RE.match((event.text or "").lstrip()) is not None
+        await self._enqueue_turn(event, interrupt=not is_slash_command)
+
+    async def _enqueue_turn(self, event: InboundQQMessage, *, interrupt: bool = True) -> None:
+        if self._stopping or not self.qq.allowed(event.chat_id):
+            return
+        peer_id = event.chat_id
+        self._debounce_batches.setdefault(peer_id, []).append(event)
+        if interrupt:
+            self._supersede_foreground(peer_id)
+        existing = self._debounce_tasks.get(peer_id)
+        if existing and not existing.done():
+            existing.cancel()
+        task = asyncio.create_task(self._flush_debounced_batch(peer_id), name="qq-debounce")
+        self._debounce_tasks[peer_id] = task
+        self._track_turn_task(task)
+
+    async def _flush_debounced_batch(self, peer_id: str) -> None:
+        task = asyncio.current_task()
+        try:
+            await asyncio.sleep(TURN_DEBOUNCE_SECONDS)
+            async with self._peer_lock(peer_id):
+                if self._stopping:
+                    return
+                batch = self._debounce_batches.pop(peer_id)
+                self._debounce_tasks.pop(peer_id)
+                turn = QQTurn()
+                self._foreground[peer_id] = (turn, task)
+                try:
+                    await self._execute_turn_batch(peer_id, batch, turn)
+                finally:
+                    del self._foreground[peer_id]
+        finally:
+            if self._debounce_tasks.get(peer_id) is task:
+                self._debounce_tasks.pop(peer_id, None)
+                self._debounce_batches.pop(peer_id, None)
+
+    def _compose_orca_envelope(
+        self,
+        *,
+        turn_id: str,
+        spec: ModelSpec,
+        batch: List[InboundQQMessage],
+        handoff_context: str,
+    ) -> str:
+        texts = [m.text.strip() for m in batch if m.text and m.text.strip()]
+        media_items: List[Tuple[str, str]] = []
+        for m in batch:
+            for mp, mt in zip(m.media_paths, m.media_types):
+                media_items.append((mp, mt))
+
+        header_lines = [
+            f"[qq-turn:{turn_id}]",
+            f"[QQ专属会话 · 来自{OWNER_NAME} | 模型:{spec.label}]",
+            "投递规则（务必遵守）：",
+            "1. 本条消息由主人从个人QQ发出，桥接服务正在等待本轮完成并将你的【最终回复正文】直接发回主人QQ。",
+            "2. 请直接在你的最终回复里写出给主人的完整答复（不要执行 orchestration reply，严禁只输出 NO_REPLY）。",
+            "3. 发送此次明确要交付的附件时，直接在最终回复里写 [QQ_FILE:/文件绝对路径]。",
+        ]
+        if handoff_context:
+            header_lines.extend(
+                [
+                    "",
+                    "【切换模型前的最近对话参考】：",
+                    handoff_context,
+                ]
+            )
+        header_lines.append("---")
+        body_parts: List[str] = []
+        if texts:
+            body_parts.append("\n\n".join(texts))
+        if media_items:
+            media_desc = "\n".join(f"- 本地已下载附件 ({mt}): `{mp}`" for mp, mt in media_items)
+            body_parts.append(f"【随消息发来的QQ媒体文件】：\n{media_desc}")
+        return "\n".join(header_lines) + "\n" + "\n\n".join(body_parts)
+
+    @staticmethod
+    def _delivery_key(peer_id: str, kind: str, value: str) -> Tuple[str, str, str]:
+        return (peer_id, kind, _hash_text(value))
+
+    def _remember_delivery(self, key: Tuple[str, str, str], source: str) -> None:
+        now = time.monotonic()
+        self._recent_deliveries = {
+            k: entry for k, entry in self._recent_deliveries.items() if now - entry[1] < 20
+        }
+        self._recent_deliveries[key] = (source, now)
+
+    def _already_delivered_by(self, key: Tuple[str, str, str], source: str) -> bool:
+        entry = self._recent_deliveries.get(key)
+        return entry is not None and entry[0] == source and time.monotonic() - entry[1] < 20
+
+    @staticmethod
+    def _file_tag_path(raw: str) -> str:
+        path = raw.strip()
+        if len(path) >= 2 and path[0] in (chr(96), "'", '"') and path[0] == path[-1]:
+            return path[1:-1].strip()
+        return path
+
+    async def _deliver_assistant_reply(
+        self,
+        peer_id: str,
+        raw_reply: str,
+        *,
+        turn: Optional[QQTurn] = None,
+        item_key: Optional[Tuple[str, str]] = None,
+    ) -> bool:
+        """Send one reply. True when it is settled (sent or nothing to send).
+
+        False means it was not sent because its turn or lane is no longer
+        current; the caller must not record it as delivered. QQ send errors
+        propagate so the caller can retry without losing the segment.
+        """
+        cleaned = (raw_reply or "").strip()
+        if not cleaned or _is_no_reply(cleaned):
+            return True
+        # A trailing NO_REPLY line never swallows the text or attachments before it.
+        cleaned = _strip_no_reply_suffix(cleaned)
+        files = dict.fromkeys(self._file_tag_path(path) for path in QQ_FILE_TAG_RE.findall(cleaned))
+        cleaned = "\n".join(line.rstrip() for line in QQ_FILE_TAG_RE.sub("", cleaned).splitlines()).strip()
+        if item_key is not None:
+            already_sent = self._attachment_delivery.setdefault(item_key, set())
+            if len(self._attachment_delivery) > ATTACHMENT_CACHE_LIMIT:
+                for old_key in list(self._attachment_delivery)[:-ATTACHMENT_CACHE_LIMIT]:
+                    if old_key != item_key:
+                        self._attachment_delivery.pop(old_key, None)
+        else:
+            already_sent = set()
+
+        def settle() -> None:
+            if item_key is not None:
+                self._attachment_delivery.pop(item_key, None)
+
+        delivery_lock = self._delivery_locks.setdefault(peer_id, asyncio.Lock())
+        async with delivery_lock:
+            if turn is not None:
+                if turn.superseded:
+                    settle()
+                    return False
+                turn.delivering = True
+            try:
+
+                def still_current():
+                    if self._stopping:
+                        return False
+                    if turn is not None:
+                        return not turn.superseded
+                    return not self._switching[peer_id] and not self._debounce_batches.get(peer_id)
+
+                def abandoned() -> bool:
+                    if turn is not None and turn.superseded:
+                        settle()
+                    return False
+
+                errors = []
+                for path in files:
+                    if not still_current():
+                        return abandoned()
+                    if path in already_sent:
+                        continue
+                    key = self._delivery_key(peer_id, "file", path)
+                    if self._already_delivered_by(key, "manual"):
+                        continue
+                    try:
+                        if await self.qq.send_file(peer_id, path, should_send=still_current):
+                            self._remember_delivery(key, "automatic")
+                            already_sent.add(path)
+                        elif not still_current():
+                            return abandoned()
+                    except QQError as error:
+                        errors.append("⚠️ 一个 QQ 附件无法发送。")
+                        logger.warning("QQ attachment send failed for %s: %s", safe_id(peer_id), error)
+                if self._already_delivered_by(self._delivery_key(peer_id, "text", cleaned), "manual"):
+                    cleaned = ""
+                text = "\n\n".join(part for part in (cleaned, "\n".join(errors)) if part)
+                if text:
+                    if not still_current():
+                        return abandoned()
+                    if not await self.qq.send_text(peer_id, text, should_send=still_current):
+                        return abandoned()
+                    self._remember_delivery(self._delivery_key(peer_id, "text", text), "automatic")
+                settle()
+                return True
+            finally:
+                if turn is not None:
+                    turn.delivering = False
+
+    def _forget_interrupt(self, key: Tuple[str, str], task: asyncio.Task[None]) -> None:
+        if self._interrupt_tasks.get(key) is task:
+            del self._interrupt_tasks[key]
+
+    def _start_interrupt(self, key: Tuple[str, str], turn: QQTurn) -> asyncio.Task[None]:
+        task = asyncio.create_task(self._interrupt_turn(key, turn), name="qq-interrupt")
+        self._interrupt_tasks[key] = task
+        self._track_turn_task(task)
+
+        def forget_settled(completed: asyncio.Task[None]) -> None:
+            if self._pending_orca.get(key) is not turn:
+                self._forget_interrupt(key, completed)
+
+        task.add_done_callback(forget_settled)
+        return task
+
+    async def _settle_previous_turn(self, key: Tuple[str, str]) -> None:
+        # Retire work from other sessions in the background. Only the target
+        # session's Stop can hold its next send behind the native barrier.
+        for old_key, previous in list(self._pending_orca.items()):
+            if old_key[0] != key[0] or old_key == key:
+                continue
+            previous.superseded = True
+            task = self._interrupt_tasks.get(old_key)
+            if task is None or task.done():
+                task = self._start_interrupt(old_key, previous)
+            task.add_done_callback(lambda done, lane=old_key: self._forget_interrupt(lane, done))
+
+        previous = self._pending_orca.get(key)
+        task = self._interrupt_tasks.get(key)
+        if task is not None and task.done():
+            # Recheck pending work with a fresh waiter. Preserve any uncertain
+            # native cancel operation on the turn for idempotent replay.
+            self._forget_interrupt(key, task)
+            task = None
+        if previous is not None and task is None:
+            task = self._start_interrupt(key, previous)
+        if task is not None:
+            try:
+                # A third incoming message can cancel this waiter. The old Stop
+                # still owns the barrier until the next waiter joins it.
+                await asyncio.shield(task)
+            finally:
+                if task.done():
+                    self._forget_interrupt(key, task)
+
+    def _clear_pending_turn(self, key: Tuple[str, str], turn: QQTurn) -> None:
+        if self._pending_orca.get(key) is turn:
+            del self._pending_orca[key]
+
+    async def _execute_turn_batch(
+        self,
+        peer_id: str,
+        batch: List[InboundQQMessage],
+        turn: QQTurn,
+    ) -> None:
+        session_id = ""
+        self._busy_peers.add(peer_id)
+        try:
+            session_id, spec, _ = await self.ensure_peer_session(peer_id)
+            self._active_turns[session_id] += 1
+            turn.peer_id = peer_id
+            turn.store_sid = session_id
+            turn.native_sid = await self._resolve_native_session(session_id)
+            key = (peer_id, turn.native_sid)
+            await self._settle_previous_turn(key)
+
+            peer = self.store.peer(peer_id)
+            if peer["assistant_delivery_initialized"].get(session_id) != turn.native_sid:
+                # First turn after the upgrade or a native switch: never replay history.
+                baseline = await self._context_journal_page(turn.native_sid, limit=100)
+                if await self._ensure_delivery_baseline(
+                    peer,
+                    session_id,
+                    turn.native_sid,
+                    baseline.get("items") or [],
+                    latest=baseline.get("latestTurn"),
+                ):
+                    self.store.save()
+            prev_sid = str(peer.get("pending_handoff_from") or "").strip()
+            handoff_context = ""
+            if prev_sid and prev_sid != session_id:
+                handoff_context = await self._build_recent_context_snippet(prev_sid)
+
+            text = self._compose_orca_envelope(
+                turn_id=turn.marker,
+                spec=spec,
+                batch=batch,
+                handoff_context=handoff_context,
+            )
+            page = await self._context_journal_page(turn.native_sid, limit=1)
+            if turn.superseded or self._stopping:
+                return
+            params = _native_mutation(
+                "agentSession.send",
+                turn.native_sid,
+                page.get("fence"),
+                {
+                    "delivery": "queue-if-active",
+                    "body": {"kind": "message", "role": "user", "blocks": [{"type": "text", "text": text}]},
+                },
+            )
+            turn.operation_id = params["envelope"]["clientOperationId"]
+            turn.dispatch = asyncio.create_task(
+                run_orca_native_json("agentSession.send", params, timeout=45.0),
+                name="qq-native-send",
+            )
+            self._track_turn_task(turn.dispatch)
+            self._pending_orca[key] = turn
+            # Killing the local send client could hide a committed send. The
+            # retirement task can look it up even while this receipt is in flight.
+            receipt = await asyncio.shield(turn.dispatch)
+            if turn.superseded:
+                return
+            value = receipt.get("value") or {}
+            if receipt.get("ok") is not True or value.get("clientMessageId") != turn.operation_id:
+                if self._send_refused(receipt):
+                    self._clear_pending_turn(key, turn)
+                raise RuntimeError("Orca 未确认 QQ 消息投递。")
+
+            logger.info("Dispatched QQ turn %s -> Orca session %s (%s)", turn.marker, session_id, spec.key)
+            result, sent_ids = await self._wait_for_turn_reply(turn)
+            if turn.superseded:
+                return
+            self._clear_pending_turn(key, turn)
+            if result == "failure":
+                raise RuntimeError("Orca 未成功完成本轮回复，请在 Orca 查看会话。")
+            if (
+                result == "success"
+                and prev_sid
+                and prev_sid != session_id
+                and peer.get("pending_handoff_from") == prev_sid
+                and peer["sessions"].get(self.store.get_active_spec(peer_id).key) == session_id
+            ):
+                peer["pending_handoff_from"] = None
+                self.store.save()
+            if not sent_ids:
+                # Segments stream as they seal; warn only when nothing reached QQ.
+                logger.warning("Turn %s finished with empty reply on session %s", turn.marker, session_id)
+        except Exception as exc:
+            logger.warning("QQ turn failed for %s (%s)", safe_id(peer_id), type(exc).__name__)
+            if not turn.superseded and not self._stopping and not isinstance(exc, QQError):
+                with contextlib.suppress(QQError):
+                    await self.qq.send_text(
+                        peer_id,
+                        "⚠️ 本轮处理失败，请在 Orca 查看会话。",
+                        should_send=lambda: not self._stopping and not turn.superseded,
+                    )
+        finally:
+            if session_id:
+                self._release_active_turn(session_id)
+            self._busy_peers.discard(peer_id)
+
+    @staticmethod
+    def _send_refused(result: Dict[str, Any]) -> bool:
+        # Transport failures and uncertain provider admission need journal proof.
+        code = (result.get("refusal") or {}).get("code")
+        return (
+            result.get("ok") is False
+            and isinstance(code, str)
+            and bool(code)
+            and code != "agent_session_operation_unknown"
+        )
+
+    async def _journal_item(self, sid: str, item_id: str) -> Dict[str, Any]:
+        result = await run_orca_native_json("agentSession.item", {"sessionId": sid, "itemId": item_id})
+        item = result.get("item")
+        if (
+            result.get("ok") is not False
+            and isinstance(item, dict)
+            and isinstance(item.get("itemId"), str)
+            and item["itemId"]
+        ):
+            # A provider alias resolves to the journal's canonical item ID.
+            return item
+        return {}
+
+    async def _journal_opener(
+        self,
+        sid: str,
+        items: Dict[str, Dict[str, Any]],
+        opener_id: str,
+    ) -> Dict[str, Any]:
+        opener = items.get(opener_id)
+        if opener is None or opener.get("shortened"):
+            return await self._journal_item(sid, opener_id)
+        return opener
+
+    # --- Assistant item delivery (itemId-idempotent, keyed by logical session) ---
+
+    async def _ensure_delivery_baseline(
+        self,
+        peer: Dict[str, Any],
+        store_sid: str,
+        native_sid: str,
+        items: List[Dict[str, Any]],
+        *,
+        latest: Optional[Dict[str, Any]] = None,
+        force: bool = False,
+    ) -> bool:
+        """Record visible finished history as delivered. True only when state changed.
+
+        Runs on first sight of a logical session and whenever its native
+        conversation changes (/clear), so upgrading never replays history.
+        """
+        initialized = peer.setdefault("assistant_delivery_initialized", {})
+        if not force and initialized.get(store_sid) == native_sid:
+            return False
+        delivered = peer.setdefault("delivered_assistant_item_ids", {})
+        ordered = list(delivered.get(store_sid) or [])
+        known = set(ordered)
+        changed = initialized.get(store_sid) != native_sid
+        # Items of a running turn stay pending for whoever owns that turn.
+        running = {
+            str(item.get("itemId"))
+            for item in items
+            if item.get("itemId") and _journal_turn(item).get("state") == "running"
+        }
+        latest = latest or {}
+        if latest.get("itemId") and (latest.get("turn") or {}).get("state") == "running":
+            running.add(str(latest["itemId"]))
+        known_turns = {
+            str(item.get("itemId")) for item in items if item.get("itemId") and _journal_turn(item)
+        }
+        known_turns |= running
+        cache: Dict[str, str] = {}
+        misses: set = set()
+        for item in sorted((row for row in items if _is_assistant_item(row)), key=_sequence):
+            item_id = str(item.get("itemId") or "")
+            if not item_id or item_id in known:
+                continue
+            scope = _scope_id(item)
+            if scope in running:
+                continue
+            if running and scope and scope not in known_turns:
+                # A provider alias may name the running turn. Resolve it only
+                # while some turn is running; baselines are rare.
+                try:
+                    if await self._canonical_scope(native_sid, scope, cache, misses) in running:
+                        continue
+                except Exception:
+                    pass  # Unresolvable: baseline it, never risk a replay.
+            known.add(item_id)
+            ordered.append(item_id)
+            changed = True
+        delivered[store_sid] = ordered[-DELIVERED_ASSISTANT_ITEM_LIMIT:]
+        initialized[store_sid] = native_sid
+        cursor = {"native_sid": native_sid, "item_id": str(latest.get("itemId") or "")}
+        watcher_seen = peer.setdefault("watcher_seen", {})
+        if watcher_seen.get(store_sid) != cursor:
+            # Keeps the legacy cursor consistent for a rollback to the old watcher.
+            watcher_seen[store_sid] = cursor
+            changed = True
+        return changed
+
+    async def _canonical_scope(
+        self,
+        native_sid: str,
+        scope_id: str,
+        cache: Dict[str, str],
+        misses: set,
+    ) -> str:
+        if not scope_id or scope_id in misses:
+            return ""
+        if scope_id in cache:
+            return cache[scope_id]
+        canonical = str((await self._journal_item(native_sid, scope_id)).get("itemId") or "")
+        if canonical:
+            cache[scope_id] = canonical
+        else:
+            # Not cached across polls: the row may not be visible yet.
+            misses.add(scope_id)
+        return canonical
+
+    async def _in_turn_scope(
+        self,
+        turn: QQTurn,
+        item: Dict[str, Any],
+        known_turns: set,
+        misses: set,
+    ) -> bool:
+        scope_id = _scope_id(item)
+        if not scope_id or not turn.turn_item_id:
+            return False
+        if scope_id == turn.turn_item_id:
+            return True
+        if scope_id in known_turns:
+            return False  # A canonical row of some other turn.
+        return (
+            await self._canonical_scope(
+                turn.native_sid,
+                scope_id,
+                turn.resolved_scopes,
+                misses,
+            )
+            == turn.turn_item_id
+        )
+
+    async def _assistant_item_text(self, native_sid: str, item: Dict[str, Any]) -> str:
+        if item.get("shortened"):
+            original_id = str(item.get("itemId") or "")
+            full = await self._journal_item(native_sid, original_id)
+            if not full or not _is_assistant_item(full) or full.get("itemId") != original_id:
+                # Never record a clipped item as delivered; the caller retries.
+                raise RuntimeError("Orca did not return the full assistant item")
+            item = full
+        return _journal_text(item, "assistant")
+
+    def _mark_handled(
+        self,
+        peer: Dict[str, Any],
+        store_sid: str,
+        item_id: str,
+        turn: Optional[QQTurn],
+    ) -> None:
+        delivered = peer.setdefault("delivered_assistant_item_ids", {}).setdefault(store_sid, [])
+        if turn is not None:
+            turn.handled_ids.add(item_id)
+        self._async_retry.pop((store_sid, item_id), None)
+        if item_id in delivered:
+            return
+        delivered.append(item_id)
+        del delivered[:-DELIVERED_ASSISTANT_ITEM_LIMIT]
+        self.store.save()
+
+    async def _deliver_journal_item(
+        self,
+        peer_id: str,
+        store_sid: str,
+        peer: Dict[str, Any],
+        item: Dict[str, Any],
+        *,
+        native_sid: str,
+        turn: Optional[QQTurn] = None,
+        final: bool = True,
+        text: Optional[str] = None,
+    ) -> bool:
+        """Deliver one assistant item. True only when text or files were sent."""
+        item_id = str(item.get("itemId") or "")
+        if not item_id or not _is_assistant_item(item):
+            return False
+        if turn is not None and (turn.superseded or item_id in turn.handled_ids):
+            return False
+        if item_id in ((peer.get("delivered_assistant_item_ids") or {}).get(store_sid) or []):
+            return False
+        raw = text if text is not None else await self._assistant_item_text(native_sid, item)
+        if _is_no_reply(raw):
+            self._mark_handled(peer, store_sid, item_id, turn)
+            return False
+        text = _strip_no_reply_suffix(raw)
+        if not text:
+            # A running item may still be filling in. Only a finished turn
+            # may settle an empty item for good.
+            if final:
+                self._mark_handled(peer, store_sid, item_id, turn)
+            return False
+        if not await self._deliver_assistant_reply(peer_id, text, turn=turn, item_key=(store_sid, item_id)):
+            return False
+        self._mark_handled(peer, store_sid, item_id, turn)
+        return True
+
+    async def _deliver_items(
+        self,
+        peer_id: str,
+        store_sid: str,
+        peer: Dict[str, Any],
+        items: List[Dict[str, Any]],
+        *,
+        native_sid: str,
+        turn: Optional[QQTurn] = None,
+        final: bool = True,
+        sent_ids: Optional[List[str]] = None,
+    ) -> List[str]:
+        # Successful IDs are appended as they happen, so a later failure keeps them.
+        sent_ids = sent_ids if sent_ids is not None else []
+        for item in sorted(items, key=_sequence):
+            if self._stopping or (turn is not None and turn.superseded):
+                break
+            if turn is None and (self._switching[peer_id] or self._debounce_batches.get(peer_id)):
+                break
+            if await self._deliver_journal_item(
+                peer_id,
+                store_sid,
+                peer,
+                item,
+                native_sid=native_sid,
+                turn=turn,
+                final=final,
+            ):
+                sent_ids.append(str(item.get("itemId")))
+        return sent_ids
+
+    def _is_reply_boundary(
+        self,
+        item: Dict[str, Any],
+        in_scope: bool,
+        turn: QQTurn,
+        record: Dict[str, Any],
+    ) -> bool:
+        lifecycle = _journal_turn(item)
+        if lifecycle:
+            # A later lifecycle row of another, newer turn: this turn's output moved on.
+            if str(item.get("itemId") or "") == turn.turn_item_id or lifecycle.get(
+                "state"
+            ) not in TERMINAL_TURN_STATES | {"running"}:
+                return False
+            ours, theirs = record.get("startedAt"), lifecycle.get("startedAt")
+            if isinstance(ours, int) and isinstance(theirs, int) and theirs < ours:
+                return False  # An older turn's row revised later.
+            return True
+        if not in_scope:
+            # Other turns' items, external status (no turn), user and system rows never seal.
+            return False
+        body = item.get("body") or {}
+        kind = body.get("kind")
+        if kind in {"tool-call", "diff"}:
+            return True
+        if kind == "message":
+            return body.get("role") in {"assistant", "reasoning"}
+        if kind == "status":
+            frame = body.get("providerFrame") or {}
+            block_text = " ".join(
+                str(block.get("text") or "")
+                for block in body.get("blocks") or []
+                if isinstance(block, dict) and block.get("type") == "text"
+            )
+            status_text = str(body.get("text") or body.get("label") or block_text)
+            return frame.get("kind") == "reply-boundary" or "orca · reply-boundary" in status_text
+        return False
+
+    async def _stable_running_assistant_items(
+        self,
+        turn: QQTurn,
+        page: Dict[str, Any],
+        record: Optional[Dict[str, Any]] = None,
+    ) -> List[Dict[str, Any]]:
+        """Assistant items of a running turn followed by a real same-turn boundary.
+
+        Orca bumps an item's sequence on every revision, so a boundary with a
+        larger sequence proves the message stopped growing. Idle-state fields
+        such as a non-empty backgroundTasks dict are never treated as a seal.
+        """
+        rows = sorted(page.get("items") or [], key=_sequence)
+        known_turns = {str(row.get("itemId")) for row in rows if _journal_turn(row)}
+        misses: set = set()
+        record = record or {}
+        stable: List[Dict[str, Any]] = []
+        sealed = False
+        for row in reversed(rows):
+            in_scope = await self._in_turn_scope(turn, row, known_turns, misses) if _scope_id(row) else False
+            if _is_assistant_item(row) and in_scope and sealed:
+                state = (row.get("body") or {}).get("state")
+                if state not in {"running", "streaming"}:
+                    stable.append(row)
+            if not sealed and self._is_reply_boundary(row, in_scope, turn, record):
+                sealed = True
+        return list(reversed(stable))
+
+    async def _terminal_scoped_items(self, turn: QQTurn, page: Dict[str, Any]) -> List[Dict[str, Any]]:
+        """Every assistant item of a finished turn, paging back only when needed."""
+        rows = list(page.get("items") or [])
+        # The opener precedes every item of its turn. The lifecycle row does
+        # not: Orca re-sequences it when the turn completes.
+        stop_ids = {turn.opener_item_id} if turn.opener_item_id else {turn.turn_item_id}
+        if page.get("hasOlder") and not stop_ids & {str(row.get("itemId") or "") for row in rows}:
+            cursor = (page.get("window") or {}).get("nextCursor")
+            if not cursor:
+                raise RuntimeError("Orca reports older journal items without a cursor")
+            visited_cursors = set()
+            while cursor:
+                if len(visited_cursors) >= TERMINAL_MAX_PAGES:
+                    raise RuntimeError("QQ turn reply spans more journal pages than allowed")
+                cursor_key = json.dumps(cursor, sort_keys=True)
+                if cursor_key in visited_cursors:
+                    raise RuntimeError("Orca repeated a journal cursor")
+                visited_cursors.add(cursor_key)
+                older = await self._context_journal_page(turn.native_sid, limit=100, before=cursor)
+                older_rows = list(older.get("items") or [])
+                rows = older_rows + rows
+                if stop_ids & {str(row.get("itemId") or "") for row in older_rows}:
+                    break
+                if not older.get("hasOlder"):
+                    break  # Reached the start of the journal: this is all of it.
+                # Never treat a partial history as the whole turn.
+                if not older_rows:
+                    raise RuntimeError("Orca returned an empty page before the turn's start")
+                cursor = (older.get("window") or {}).get("nextCursor")
+                if not cursor:
+                    raise RuntimeError("Orca reports older journal items without a cursor")
+        unique: Dict[str, Dict[str, Any]] = {}
+        for row in rows:
+            if row.get("itemId"):
+                unique[str(row["itemId"])] = row  # The newest copy wins.
+        known_turns = {item_id for item_id, row in unique.items() if _journal_turn(row)}
+        misses: set = set()
+        scoped = [
+            row
+            for row in unique.values()
+            if _is_assistant_item(row) and await self._in_turn_scope(turn, row, known_turns, misses)
+        ]
+        return sorted(scoped, key=_sequence)
+
+    def _passive_budget(self, peer_id: str) -> int:
+        """Passive replies still available for the latest inbound QQ message.
+
+        qqbot.py has no public query, so this reads its own bookkeeping
+        (QQBot._reply[peer]: seq is reserved before each POST, for every text
+        chunk, file and qq-ctl send). Missing or expiring windows count as 0.
+        """
+        reply = (getattr(self.qq, "_reply", None) or {}).get(peer_id)
+        clock = getattr(self.qq, "_clock", time.monotonic)
+        try:
+            if reply is None or clock() >= reply.expires_at - PASSIVE_EXPIRY_MARGIN_SECONDS:
+                return 0
+            return max(0, PASSIVE_LIMIT - int(reply.seq))
+        except (AttributeError, TypeError, ValueError):
+            return 0
+
+    def _segment_cost(self, text: str, item_key: Tuple[str, str]) -> int:
+        """QQ messages one segment would use: text chunks plus unsent files."""
+        cleaned = _strip_no_reply_suffix(text)
+        sent = self._attachment_delivery.get(item_key) or set()
+        files = {self._file_tag_path(path) for path in QQ_FILE_TAG_RE.findall(cleaned)} - sent
+        body = QQ_FILE_TAG_RE.sub("", cleaned).strip()
+        return len(list(chunk_text(body))) + len(files)
+
+    async def _deliver_running_segments(
+        self,
+        turn: QQTurn,
+        peer: Dict[str, Any],
+        items: List[Dict[str, Any]],
+        sent_ids: List[str],
+    ) -> None:
+        """Send sealed mid-turn segments only while passive quota is left for the final answer."""
+        for item in sorted(items, key=_sequence):
+            if self._stopping or turn.superseded:
+                return
+            item_id = str(item.get("itemId") or "")
+            if (
+                not item_id
+                or item_id in turn.handled_ids
+                or item_id in ((peer.get("delivered_assistant_item_ids") or {}).get(turn.store_sid) or [])
+            ):
+                continue
+            text = await self._assistant_item_text(turn.native_sid, item)
+            if not _is_no_reply(text) and _strip_no_reply_suffix(text):
+                cost = self._segment_cost(text, (turn.store_sid, item_id))
+                if self._passive_budget(turn.peer_id) < cost + PASSIVE_RESERVE_FOR_FINAL:
+                    # Hold this and every later segment; the final pass merges them.
+                    if not turn.passive_hold:
+                        logger.info("QQ turn %s holds mid-turn segments to keep a passive reply", turn.marker)
+                    turn.passive_hold = True
+                    return
+            if await self._deliver_journal_item(
+                turn.peer_id,
+                turn.store_sid,
+                peer,
+                item,
+                native_sid=turn.native_sid,
+                turn=turn,
+                final=False,
+                text=text,
+            ):
+                sent_ids.append(item_id)
+
+    async def _deliver_final_segments(
+        self,
+        turn: QQTurn,
+        peer: Dict[str, Any],
+        items: List[Dict[str, Any]],
+        sent_ids: List[str],
+    ) -> None:
+        """Send everything not yet delivered as one reply, chunked by qqbot at MAX_TEXT."""
+        pending: List[Tuple[Dict[str, Any], str]] = []
+        for item in sorted(items, key=_sequence):
+            if self._stopping or turn.superseded:
+                return
+            item_id = str(item.get("itemId") or "")
+            if (
+                not item_id
+                or item_id in turn.handled_ids
+                or item_id in ((peer.get("delivered_assistant_item_ids") or {}).get(turn.store_sid) or [])
+            ):
+                continue
+            text = await self._assistant_item_text(turn.native_sid, item)
+            if _is_no_reply(text) or not _strip_no_reply_suffix(text):
+                self._mark_handled(peer, turn.store_sid, item_id, turn)
+                continue
+            pending.append((item, _strip_no_reply_suffix(text)))
+        if len(pending) == 1:
+            item, text = pending[0]
+            if await self._deliver_journal_item(
+                turn.peer_id,
+                turn.store_sid,
+                peer,
+                item,
+                native_sid=turn.native_sid,
+                turn=turn,
+                text=text,
+            ):
+                sent_ids.append(str(item["itemId"]))
+            return
+        if not pending:
+            return
+        ids = [str(item["itemId"]) for item, _ in pending]
+        # The attachment ledger key names the exact merged set, so a retry of
+        # the same set never re-sends a file that already went out.
+        merged_key = (turn.store_sid, "merged:" + ",".join(ids))
+        # Files an earlier per-item attempt already sent count as sent here too.
+        carried = self._attachment_delivery.setdefault(merged_key, set())
+        for item_id in ids:
+            carried |= self._attachment_delivery.get((turn.store_sid, item_id)) or set()
+        if await self._deliver_assistant_reply(
+            turn.peer_id,
+            "\n\n".join(text for _, text in pending),
+            turn=turn,
+            item_key=merged_key,
+        ):
+            for item_id in ids:
+                self._attachment_delivery.pop((turn.store_sid, item_id), None)
+                self._mark_handled(peer, turn.store_sid, item_id, turn)
+            sent_ids.extend(ids)
+
+    async def _deliver_turn_segments(
+        self,
+        turn: QQTurn,
+        page: Dict[str, Any],
+        record: Dict[str, Any],
+        *,
+        final: bool,
+        sent_ids: List[str],
+    ) -> Optional[Exception]:
+        """Bounded backoff for one pass. Returns the last error instead of raising."""
+        peer = self.store.peer(turn.peer_id)
+        items: Optional[List[Dict[str, Any]]] = None
+        last_error: Optional[Exception] = None
+        for attempt in range(SEGMENT_SEND_ATTEMPTS):
+            try:
+                if items is None:
+                    items = (
+                        await self._terminal_scoped_items(turn, page)
+                        if final
+                        else await self._stable_running_assistant_items(turn, page, record)
+                    )
+                if final:
+                    await self._deliver_final_segments(turn, peer, items, sent_ids)
+                else:
+                    await self._deliver_running_segments(turn, peer, items, sent_ids)
+                return None
+            except Exception as exc:
+                last_error = exc
+                if turn.superseded or self._stopping:
+                    return None
+                if attempt + 1 < SEGMENT_SEND_ATTEMPTS:
+                    await asyncio.sleep(SEGMENT_RETRY_BASE_SECONDS * 2**attempt)
+        return last_error
+
+    async def _find_qq_turn(self, turn: QQTurn, page: Dict[str, Any]) -> Dict[str, Any]:
+        items = {item["itemId"]: item for item in page.get("items") or []}
+        if turn.turn_item_id:
+            latest = page.get("latestTurn") or {}
+            if (
+                turn.turn_item_id not in items
+                and latest.get("itemId") == turn.turn_item_id
+                and isinstance(latest.get("turn"), dict)
+                and latest["turn"]
+            ):
+                return latest["turn"]
+            item = items.get(turn.turn_item_id) or await self._journal_item(
+                turn.native_sid, turn.turn_item_id
+            )
+            if record := _journal_turn(item):
+                return record
+        records = {item_id: record for item_id, item in items.items() if (record := _journal_turn(item))}
+        latest = page.get("latestTurn") or {}
+        if latest.get("itemId"):
+            # Prefer the host's latest projection, then check other visible turns.
+            latest_id = latest["itemId"]
+            latest_record = latest.get("turn") or records.get(latest_id) or {}
+            records.pop(latest_id, None)
+            records[latest_id] = latest_record
+        for item_id, record in reversed(list(records.items())):
+            opener_id = record.get("userItemId")
+            if not opener_id or opener_id == item_id:
+                continue
+            opener = await self._journal_opener(turn.native_sid, items, opener_id)
+            if _qq_marker(_journal_text(opener, "user")) == turn.marker:
+                turn.turn_item_id = item_id
+                turn.opener_item_id = opener["itemId"]
+                return record
+        return {}
+
+    async def _interrupt_turn(self, key: Tuple[str, str], turn: QQTurn) -> None:
+        try:
+            async with deadline(INTERRUPT_TIMEOUT_SECONDS):
+                while True:
+                    dispatch = turn.dispatch
+                    if (
+                        turn.cancel_params is None
+                        and dispatch is not None
+                        and dispatch.done()
+                        and not dispatch.cancelled()
+                    ):
+                        if dispatch.exception() is None and self._send_refused(dispatch.result()):
+                            break
+                    page = await self._context_journal_page(turn.native_sid, limit=60)
+                    record = await self._find_qq_turn(turn, page)
+                    state = record.get("state")
+                    if state == "running" and record.get("turnId") and not turn.stop_accepted:
+                        if turn.cancel_params is None:
+                            turn.cancel_params = _native_mutation(
+                                "agentSession.cancel",
+                                turn.native_sid,
+                                page.get("fence"),
+                                {"turnId": record["turnId"]},
+                            )
+                    if turn.cancel_params is not None:
+                        # Replay an ambiguous Stop even if the turn just ended.
+                        # Orca serializes the same operation ID behind the
+                        # original and does not apply it a second time.
+                        params = turn.cancel_params
+                        try:
+                            result = await run_orca_native_json("agentSession.cancel", params)
+                        except (RuntimeError, OSError, TimeoutError):
+                            await asyncio.sleep(INTERRUPT_POLL_SECONDS)
+                            continue
+                        value = result.get("value") or {}
+                        if result.get("ok") is not True or value.get("turnId") != params["turnId"]:
+                            raise RuntimeError("Orca 未确认上一轮的取消操作。")
+                        turn.stop_accepted = value.get("cancelled") is True
+                        turn.cancel_params = None
+
+                    queued = _is_queued(page, turn.operation_id)
+                    if queued:
+                        params = _native_mutation(
+                            "agentSession.queuedMessageDelete",
+                            turn.native_sid,
+                            page.get("fence"),
+                            {"messageId": turn.operation_id},
+                        )
+                        result = await run_orca_native_json("agentSession.queuedMessageDelete", params)
+                        value = result.get("value") or {}
+                        if (
+                            result.get("ok") is True
+                            and value.get("messageId") == turn.operation_id
+                            and (value.get("deleted") is True or value.get("disposition") == "withdrawn")
+                        ):
+                            if not record:
+                                break
+                            queued = False
+
+                    if not queued and turn.cancel_params is None and state in TERMINAL_TURN_STATES:
+                        break
+
+                    rejected = any(
+                        (
+                            row.get("clientMessageId") == turn.operation_id
+                            or row.get("queuedMessageId") == turn.operation_id
+                        )
+                        and row.get("dispatchState") == "rejected"
+                        and not row.get("keptAsQueuedMessageId")
+                        for row in page.get("submissions") or []
+                    )
+                    if rejected and not queued and not record:
+                        break
+                    await asyncio.sleep(INTERRUPT_POLL_SECONDS)
+        except Exception as exc:
+            raise RuntimeError("无法确认上一轮已经停止，未投递这条QQ消息。") from exc
+
+        self._clear_pending_turn(key, turn)
+
+    async def _wait_for_turn_reply(self, turn: QQTurn) -> Tuple[str, List[str]]:
+        """Stream sealed segments while running, then the rest once complete.
+
+        Returns the outcome and the IDs of items actually sent to QQ.
+        """
+        if not turn.peer_id or not turn.store_sid:
+            raise RuntimeError("QQ turn has no logical Orca session")
+        delivered_ids: List[str] = []
+        terminal_failures = 0
+        running_failures = 0
+        running_retry_at = 0.0
+        try:
+            async with deadline(TURN_TIMEOUT_SECONDS):
+                read_failures = 0
+                while True:
+                    try:
+                        page = await self._context_journal_page(turn.native_sid, limit=60)
+                        record = await self._find_qq_turn(turn, page)
+                    except Exception:
+                        read_failures += 1
+                        if read_failures >= 3:
+                            raise
+                        await asyncio.sleep(TURN_POLL_SECONDS)
+                        continue
+                    read_failures = 0
+                    if turn.superseded:
+                        return "superseded", delivered_ids
+                    state = record.get("state")
+                    terminal = state in TERMINAL_TURN_STATES
+                    if terminal and _is_queued(page, turn.operation_id):
+                        # The turn ended but Orca still has a returned draft.
+                        # Keep its pending ownership for the next retirement.
+                        raise RuntimeError("Orca 已结束本轮，原消息仍在队列中，请在 Orca 查看会话。")
+                    success = state == "completed" and record.get("outcome") == "success"
+                    running = state == "running" and time.monotonic() >= running_retry_at
+                    if turn.turn_item_id and (success or running):
+                        error = await self._deliver_turn_segments(
+                            turn,
+                            page,
+                            record,
+                            final=success,
+                            sent_ids=delivered_ids,
+                        )
+                        if turn.superseded:
+                            return "superseded", delivered_ids
+                        if error is not None and success:
+                            terminal_failures += 1
+                            logger.warning(
+                                "QQ reply delivery failed for turn %s (%s), round %d",
+                                turn.marker,
+                                type(error).__name__,
+                                terminal_failures,
+                            )
+                            if terminal_failures >= TERMINAL_DELIVERY_ROUNDS:
+                                # The turn is finished; nothing is left to retire.
+                                self._clear_pending_turn((turn.peer_id, turn.native_sid), turn)
+                                raise error
+                            await asyncio.sleep(TURN_POLL_SECONDS)
+                            continue
+                        if error is not None:
+                            # Keep watching the running turn; back off further sends.
+                            running_failures += 1
+                            running_retry_at = time.monotonic() + min(
+                                RUNNING_RETRY_MAX_SECONDS,
+                                2.0 ** min(running_failures, RETRY_EXPONENT_CAP),
+                            )
+                            logger.warning(
+                                "QQ segment delivery failed for turn %s (%s); still watching",
+                                turn.marker,
+                                type(error).__name__,
+                            )
+                        else:
+                            running_failures = 0
+                    if terminal:
+                        return ("success" if success else "failure"), delivered_ids
+                    rejected = any(
+                        (
+                            row.get("clientMessageId") == turn.operation_id
+                            or row.get("queuedMessageId") == turn.operation_id
+                        )
+                        and row.get("dispatchState") == "rejected"
+                        for row in page.get("submissions") or []
+                    )
+                    if rejected:
+                        # If Orca saved a returned draft, keep it tracked so
+                        # the next input can withdraw it before submitting.
+                        raise RuntimeError("Orca 拒绝了本轮消息，请在 Orca 查看会话。")
+                    await asyncio.sleep(TURN_POLL_SECONDS)
+        except TimeoutError as exc:
+            raise TimeoutError(
+                f"等待 Bot 回复超时（>{int(TURN_TIMEOUT_SECONDS)}s），请发送 /status 查看会话状态。"
+            ) from exc
+
+    # --- Background Watcher ---
+
+    def _ignore_async_turn(self, key: Tuple[str, str]) -> None:
+        if len(self._async_ignored_turns) >= ASYNC_IGNORED_TURN_LIMIT:
+            self._async_ignored_turns.clear()
+        self._async_ignored_turns.add(key)
+
+    async def _read_async_replies(
+        self,
+        native_sid: str,
+        *,
+        page: Dict[str, Any],
+        delivered_ids: Optional[set] = None,
+    ) -> List[Tuple[str, List[Dict[str, Any]]]]:
+        """Undelivered assistant items of finished wakeup turns, oldest turn first.
+
+        A turn qualifies when it completed successfully, was opened by an
+        external agent wakeup or is a self-opened synthetic turn, and is not a
+        [qq-turn:...] turn (the foreground owns those, including leftovers of
+        an interrupted one).
+        """
+        if page.get("actionablePromptIds"):
+            return []
+        delivered_ids = delivered_ids or set()
+        rows = list(page.get("items") or [])
+        items = {str(row["itemId"]): row for row in rows if row.get("itemId")}
+        records = {item_id: record for item_id, row in items.items() if (record := _journal_turn(row))}
+        latest = page.get("latestTurn") or {}
+        if latest.get("itemId"):
+            records[str(latest["itemId"])] = latest.get("turn") or records.get(str(latest["itemId"])) or {}
+
+        # Group only undelivered items, so a fully delivered turn costs no lookups.
+        cache = self._async_scope_cache.setdefault(native_sid, {})
+        if len(cache) > ASYNC_IGNORED_TURN_LIMIT:
+            cache.clear()
+        misses: set = set()
+        pending: Dict[str, List[Dict[str, Any]]] = {}
+        for row in rows:
+            item_id = str(row.get("itemId") or "")
+            if not item_id or item_id in delivered_ids or not _is_assistant_item(row):
+                continue
+            scope = _scope_id(row)
+            if (native_sid, scope) in self._async_ignored_turns:
+                continue
+            canonical = (
+                scope if scope in records else await self._canonical_scope(native_sid, scope, cache, misses)
+            )
+            if canonical in records and (native_sid, canonical) not in self._async_ignored_turns:
+                pending.setdefault(canonical, []).append(row)
+
+        max_sequence = max((_sequence(row) for row in rows), default=0)
+
+        def order(turn_item_id: str) -> int:
+            if turn_item_id in items and _sequence(items[turn_item_id]):
+                return _sequence(items[turn_item_id])
+            # latestTurn may have slid out of the window without a sequence.
+            return min(
+                (_sequence(row) for row in pending[turn_item_id] if _sequence(row)), default=max_sequence + 1
+            )
+
+        results = []
+        for turn_item_id in sorted(pending, key=order):
+            record = records[turn_item_id]
+            state = record.get("state")
+            if state != "completed" or record.get("outcome") not in {None, "success"}:
+                if state in TERMINAL_TURN_STATES:
+                    self._ignore_async_turn((native_sid, turn_item_id))
+                continue
+            opener_id = str(record.get("userItemId") or "")
+            if not opener_id:
+                self._ignore_async_turn((native_sid, turn_item_id))
+                continue
+            if opener_id != turn_item_id:
+                opener = await self._journal_opener(native_sid, items, opener_id)
+                if not opener:
+                    continue
+                if _qq_marker(_journal_text(opener, "user")) or not _is_external_wakeup(opener):
+                    self._ignore_async_turn((native_sid, turn_item_id))
+                    continue
+            results.append((turn_item_id, sorted(pending[turn_item_id], key=_sequence)))
+        return results
+
+    def _watcher_lane_current(self, peer_id: str, pdata: Dict[str, Any], model: str, sid: str) -> bool:
+        return not (
+            self._stopping
+            or self._debounce_batches.get(peer_id)
+            or self._switching[peer_id]
+            or sid in self._active_turns
+            or pdata.get("active_model", DEFAULT_MODEL_KEY) != model
+            or (pdata.get("sessions") or {}).get(model) != sid
+        )
+
+    def _settled_async_ids(self, pdata: Dict[str, Any], store_sid: str) -> set:
+        return set((pdata.get("delivered_assistant_item_ids") or {}).get(store_sid) or []) | set(
+            (pdata.get("abandoned_assistant_item_ids") or {}).get(store_sid) or []
+        )
+
+    def _defer_async_item(self, pdata: Dict[str, Any], store_sid: str, item_id: str) -> bool:
+        """Back off a failed async item. True when it was given up for good."""
+        key = (store_sid, item_id)
+        failures = self._async_retry.get(key, (0, 0.0))[0] + 1
+        if failures >= ASYNC_MAX_ATTEMPTS:
+            self._async_retry.pop(key, None)
+            abandoned = pdata.setdefault("abandoned_assistant_item_ids", {}).setdefault(store_sid, [])
+            if item_id not in abandoned:
+                abandoned.append(item_id)
+                del abandoned[:-ABANDONED_ASSISTANT_ITEM_LIMIT]
+                self.store.save()
+            logger.error("QQ async reply item gave up after %d attempts; later replies continue", failures)
+            return True
+        delay = min(
+            ASYNC_RETRY_MAX_SECONDS, WATCHER_POLL_SECONDS * 2 ** min(failures - 1, RETRY_EXPONENT_CAP)
+        )
+        if key not in self._async_retry and len(self._async_retry) >= ATTACHMENT_CACHE_LIMIT:
+            self._async_retry.pop(next(iter(self._async_retry)))
+        self._async_retry[key] = (failures, time.monotonic() + delay)
+        return False
+
+    async def _deliver_async_turn(
+        self,
+        peer_id: str,
+        pdata: Dict[str, Any],
+        store_sid: str,
+        native_sid: str,
+        items: List[Dict[str, Any]],
+    ) -> List[str]:
+        """Deliver one wakeup turn item by item; one bad item never stops the others."""
+        sent: List[str] = []
+        for row in sorted(items, key=_sequence):
+            item_id = str(row.get("itemId") or "")
+            if not item_id or item_id in self._settled_async_ids(pdata, store_sid):
+                continue
+            if time.monotonic() < self._async_retry.get((store_sid, item_id), (0, 0.0))[1]:
+                break  # Keep this turn's order; later turns still go out.
+            try:
+                await self._deliver_items(
+                    peer_id, store_sid, pdata, [row], native_sid=native_sid, sent_ids=sent
+                )
+            except Exception as exc:
+                logger.warning(
+                    "QQ async delivery failed for %s (%s); will retry", safe_id(peer_id), type(exc).__name__
+                )
+                if not self._defer_async_item(pdata, store_sid, item_id):
+                    break
+                continue
+            if item_id not in self._settled_async_ids(pdata, store_sid):
+                break  # The lane changed mid-delivery; retry on a later poll.
+        return sent
+
+    async def _check_watcher_peer(self, peer_id: str, pdata: dict) -> None:
+        if not self.qq.allowed(peer_id) or not isinstance(pdata, dict):
+            return
+        model = pdata.get("active_model", DEFAULT_MODEL_KEY)
+        sid = (pdata.get("sessions") or {}).get(model)
+        lock = self._peer_lock(peer_id)
+        if not sid or sid in self._active_turns or self._debounce_batches.get(peer_id) or lock.locked():
+            return
+        async with lock:
+            native_sid = await self._resolve_native_session(sid)
+            if (peer_id, native_sid) in self._pending_orca:
+                return
+            # One history read per poll; everything below reuses this page.
+            page = await self._context_journal_page(native_sid, limit=100)
+            if not self._watcher_lane_current(peer_id, pdata, model, sid):
+                return
+            if await self._ensure_delivery_baseline(
+                pdata,
+                sid,
+                native_sid,
+                page.get("items") or [],
+                latest=page.get("latestTurn"),
+            ):
+                self.store.save()
+            replies = await self._read_async_replies(
+                native_sid,
+                page=page,
+                delivered_ids=self._settled_async_ids(pdata, sid),
+            )
+            sent_any = False
+            for _, items in replies:
+                if not self._watcher_lane_current(peer_id, pdata, model, sid):
+                    return
+                try:
+                    sent = await self._deliver_async_turn(peer_id, pdata, sid, native_sid, items)
+                except Exception as exc:  # Defensive: one turn never blocks the next.
+                    logger.warning(
+                        "QQ async turn delivery failed for %s (%s)", safe_id(peer_id), type(exc).__name__
+                    )
+                    continue
+                sent_any = sent_any or bool(sent)
+                if sent:
+                    logger.info("Delivered %d async QQ segments to %s", len(sent), safe_id(peer_id))
+            latest_id = str((page.get("latestTurn") or {}).get("itemId") or "")
+            cursor = {"native_sid": native_sid, "item_id": latest_id}
+            if sent_any and pdata.setdefault("watcher_seen", {}).get(sid) != cursor:
+                pdata["watcher_seen"][sid] = cursor
+                self.store.save()
+
+    async def _async_session_watcher(self) -> None:
+        while self._running:
+            await asyncio.sleep(WATCHER_POLL_SECONDS)
+            for peer_id, pdata in list(self.store.data["peers"].items()):
+                try:
+                    await self._check_watcher_peer(peer_id, pdata)
+                except Exception as exc:
+                    logger.warning("QQ watcher failed for %s (%s)", safe_id(peer_id), type(exc).__name__)
+
+    # --- Local control socket ---
+
+    def _handle_ipc_client(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+        if self._stopping or len(self._ipc_clients) >= 16:
+            writer.close()
+            return
+        task = asyncio.create_task(self._serve_ipc(reader, writer), name="qq-ipc")
+        self._ipc_clients.add(task)
+        task.add_done_callback(self._ipc_clients.discard)
+
+    async def _serve_ipc(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+        try:
+            try:
+                raw = await asyncio.wait_for(reader.readline(), timeout=10.0)
+                req = json.loads(raw) if raw else None
+                if not isinstance(req, dict):
+                    raise ValueError
+                response = await self._dispatch_ipc(req.get("action"), req)
+            except (UnicodeError, ValueError, RecursionError, TimeoutError):
+                response = {"ok": False, "error": "Invalid or timed-out IPC request"}
+            except QQError as error:
+                response = {"ok": False, "error": str(error)}
+            except Exception as error:
+                logger.warning("QQ IPC request failed (%s)", type(error).__name__)
+                response = {"ok": False, "error": "QQ bridge request failed"}
+            writer.write((json.dumps(response, ensure_ascii=False) + "\n").encode("utf-8"))
+            await asyncio.wait_for(writer.drain(), timeout=5)
+        except (OSError, TimeoutError):
+            pass
+        finally:
+            writer.close()
+            with contextlib.suppress(OSError, TimeoutError):
+                await asyncio.wait_for(writer.wait_closed(), timeout=2)
+
+    async def _dispatch_ipc(self, action: str, req: dict) -> dict:
+        peer_id = req.get("to") or self.qq.home_peer
+        if action == "status" and not peer_id and self.qq._binding:
+            return {"ok": True, "waiting_for_first_dm": True}
+        if self._stopping or not self.qq.allowed(peer_id):
+            return {"ok": False, "error": "Destination is not on the QQ allowlist"}
+        if action in ("compact", "clear"):
+            instructions = req.get("instructions", "")
+            if not isinstance(instructions, str) or len(instructions) > 4096:
+                return {"ok": False, "error": "Invalid compact instructions"}
+            return await self._run_context_command(peer_id, action, instructions)
+        if action == "status":
+            return await self._status_for(peer_id)
+        if action == "switch_model":
+            raw = req.get("model")
+            spec = resolve_model_spec(raw) if isinstance(raw, str) else None
+            if not spec:
+                return {"ok": False, "error": "Unknown model. Run qq-ctl model for choices"}
+            sid, _, created = await self._switch_model(peer_id, spec, force_new=req.get("force_new") is True)
+            return {
+                "ok": True,
+                "active_model": spec.key,
+                "label": spec.label,
+                "session_id": sid,
+                "created": created,
+            }
+        if action == "send":
+            text = req.get("text", "")
+            files = req.get("files", [])
+            if (
+                not isinstance(text, str)
+                or not isinstance(files, list)
+                or len(files) > 8
+                or not all(isinstance(path, str) for path in files)
+                or not (text.strip() or files)
+            ):
+                return {"ok": False, "error": "Specify text or up to eight local files"}
+            return await self._send_manual(peer_id, text, files)
+        return {"ok": False, "error": "Unknown QQ bridge action"}
+
+    async def _send_manual(self, peer_id: str, text: str, files: list[str]) -> dict:
+        ids = []
+        errors = []
+        delivery_lock = self._delivery_locks.setdefault(peer_id, asyncio.Lock())
+        async with delivery_lock:
+            key = self._delivery_key(peer_id, "text", text)
+            if text.strip() and not self._already_delivered_by(key, "automatic"):
+                try:
+                    ids.extend(await self.qq.send_text(peer_id, text))
+                    self._remember_delivery(key, "manual")
+                except QQError as error:
+                    errors.append(str(error))
+            for path in dict.fromkeys(files):
+                key = self._delivery_key(peer_id, "file", path)
+                if self._already_delivered_by(key, "automatic"):
+                    continue
+                try:
+                    ids.append(await self.qq.send_file(peer_id, path))
+                    self._remember_delivery(key, "manual")
+                except QQError as error:
+                    errors.append(str(error))
+        return {"ok": not errors, "message_ids": ids, "errors": errors}
+
+
+def _setup_logging(verbose: bool) -> None:
+    logging.basicConfig(
+        level=logging.DEBUG if verbose else logging.INFO,
+        format="%(asctime)s %(levelname)s %(name)s: %(message)s",
+        stream=sys.stdout,
+    )
+    # Transport diagnostics from dependency modules can include request URLs.
+    for name in ("aiohttp", "asyncio"):
+        logging.getLogger(name).setLevel(logging.CRITICAL)
+
+
+async def _ipc_call(payload: dict, timeout: float = 60.0) -> dict:
+    try:
+        require_private(STATE_DIR, 0o700, stat.S_ISDIR)
+        require_private(SOCKET_PATH, 0o600, stat.S_ISSOCK)
+    except FileNotFoundError:
+        raise RuntimeError("QQ bridge is not running (missing control socket)") from None
+    data = (json.dumps(payload, ensure_ascii=False) + "\n").encode("utf-8")
+    if len(data) >= IPC_LIMIT:
+        raise ValueError("QQ control request exceeds 256 KiB")
+    reader, writer = await asyncio.wait_for(
+        asyncio.open_unix_connection(str(SOCKET_PATH), limit=IPC_LIMIT),
+        timeout=5,
+    )
+    try:
+        writer.write(data)
+        await asyncio.wait_for(writer.drain(), timeout=5)
+        line = await asyncio.wait_for(reader.readline(), timeout=timeout)
+        return json.loads(line) if line else {"ok": False, "error": "Empty QQ bridge response"}
+    finally:
+        writer.close()
+        with contextlib.suppress(OSError, TimeoutError):
+            await asyncio.wait_for(writer.wait_closed(), timeout=2)
+
+
+async def _run_daemon() -> int:
+    os.umask(0o077)
+    bridge = OrcaQQBridge(SETTINGS)
+    stop = asyncio.Event()
+    loop = asyncio.get_running_loop()
+    for sig in (signal.SIGINT, signal.SIGTERM):
+        loop.add_signal_handler(sig, stop.set)
+    await bridge.start()
+    try:
+        await stop.wait()
+    finally:
+        await bridge.stop()
+    return 0
+
+
+def main(argv=None) -> int:
+    parser = argparse.ArgumentParser(description="Orca Bot QQ bridge")
+    sub = parser.add_subparsers(dest="command", required=True)
+    run = sub.add_parser("run", help="Run the QQ bridge daemon")
+    run.add_argument("--verbose", action="store_true")
+    actions = {
+        name: sub.add_parser(name, help=help_text)
+        for name, help_text in (
+            ("status", "Show gateway and conversation status"),
+            ("send", "Send text or local files"),
+            ("compact", "Compact the current conversation"),
+            ("clear", "Clear the current conversation"),
+            ("model", "List or switch models"),
+        )
+    }
+    for action in actions.values():
+        action.add_argument("--to", default="", help="Allowlisted QQ OpenID, defaults to home peer")
+    send = actions["send"]
+    text_source = send.add_mutually_exclusive_group()
+    text_source.add_argument("--text", default="")
+    text_source.add_argument("--text-file", type=Path)
+    send.add_argument("--file", action="append", default=[], help="Local file path (repeatable)")
+    actions["compact"].add_argument("instructions", nargs="*")
+    actions["model"].add_argument("name", nargs="?")
+    actions["model"].add_argument("--new", action="store_true")
+    logs = sub.add_parser("logs", help="Show daemon logs")
+    logs.add_argument("--error", action="store_true")
+    logs.add_argument("--follow", "-f", action="store_true")
+    logs.add_argument("--lines", "-n", type=int, default=100)
+    args = parser.parse_args(argv)
+
+    try:
+        if args.command == "run":
+            _setup_logging(args.verbose)
+            return asyncio.run(_run_daemon())
+        if args.command == "logs":
+            if not 1 <= args.lines <= 10000:
+                parser.error("--lines must be between 1 and 10000")
+            file = LOGS_DIR / ("bridge.error.log" if args.error else "bridge.log")
+            if not file.is_file():
+                raise RuntimeError("QQ bridge log is not available")
+            tail = ["/usr/bin/tail", "-n", str(args.lines)]
+            if args.follow:
+                tail.append("-f")
+            os.execv(tail[0], [*tail, str(file)])
+        payload = {"action": args.command, "to": args.to}
+        timeout = 60
+        if args.command == "model":
+            if not args.name:
+                if args.new or args.to:
+                    parser.error("model --new/--to requires a model name")
+                for spec in MODEL_PRESETS:
+                    print(f"{spec.key:16s} {spec.label} ({spec.agent}:{spec.model}:{spec.effort or '-'})")
+                return 0
+            payload.update(action="switch_model", model=args.name, force_new=args.new)
+        if args.command == "compact":
+            payload["instructions"] = " ".join(args.instructions)
+        if args.command in {"compact", "clear"}:
+            timeout = CONTEXT_COMMAND_TIMEOUT_SECONDS + 60
+        if args.command == "send":
+            text = args.text
+            if args.text_file:
+                text = read_attachment(
+                    STATE_DIR, str(args.text_file.expanduser().absolute()), IPC_LIMIT
+                ).decode()
+            if not text.strip() and not args.file:
+                parser.error("send requires --text, --text-file or --file")
+            files = []
+            for path in args.file:
+                absolute = os.path.join(os.getcwd(), os.path.expanduser(path))
+                files.append("/".join(part for part in absolute.split("/") if part != "."))
+            payload.update(text=text, files=files)
+            timeout = 240
+        response = asyncio.run(_ipc_call(payload, timeout=timeout))
+        print(json.dumps(response, ensure_ascii=False, indent=2))
+        return 0 if response.get("ok") else 1
+    except (RuntimeError, ValueError, OSError, TimeoutError, UnicodeError) as error:
+        message = str(error) if type(error) is RuntimeError else type(error).__name__
+        print(f"QQ bridge: {message}", file=sys.stderr)
+        return 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

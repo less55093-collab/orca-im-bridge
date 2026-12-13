@@ -1,0 +1,106 @@
+# Orca IM Bridge
+
+[中文](README.md) · [Agent setup](AGENT_SETUP.md) · macOS · Python 3.10+ · MIT
+
+> **Unofficial project.** No affiliation with or endorsement by Tencent, WeChat, QQ or Orca. The bridge runs on your Mac and connects directly to the platforms without a third-party relay. Messages still reach the platforms and the models and tools you configure in Orca. For lawful personal use only. Assess platform terms, account risks and data exposure before use.
+
+## Paste this into the Orca Bot you want to connect
+
+> Please follow https://raw.githubusercontent.com/less55093-collab/orca-im-bridge/main/AGENT_SETUP.md to connect this Bot to my personal WeChat.
+
+Scan the code on your Mac, confirm on your phone and send a DM. The Bot discovers its home workspace and installs the service and skill. No UUID copying, public inbound port or separate model key required. For QQ, replace “my personal WeChat” with “my QQ platform bot” and prepare your AppID and AppSecret.
+
+**First-DM binding grants Bot access to the first valid private sender.** Prefer `--openid`. Omit it only while the bot is private and you are the sole possible sender. Verify the binding before exposing the bot. Never paste AppSecret into chat.
+
+## Channels
+
+| Feature | WeChat | QQ |
+|---|---|---|
+| Identity | Personal iLink QR login | QQ platform bot, one OpenID |
+| Transport | Long polling, typing, AES-encrypted CDN media | WebSocket, token refresh, escaped retry for rejected URLs |
+| Files | Images, videos and documents up to 100 MiB outbound | Images and documents up to 3,700,000 bytes outbound |
+| Limits | Sign in again after expiry. Proactive sends may need a DM first | Limited passive reply count and window. The bridge reserves capacity for the final answer when possible |
+
+Both independent processes reject group chats and batch bubbles over 1.2 seconds. A follow-up requests cancellation of active work. Actions already performed cannot be undone by cancellation. The bridge forwards completed segments by `itemId` and `sequence`, retries at completion and tracks delivered items. Network failures, quotas and restarts can still cause missing or duplicate delivery.
+
+```text
+WeChat ⇄ iLink / CDN ⇄ weixin daemon ─┐
+                                      ├─ Orca CLI + RuntimeClient ⇄ dedicated Bot chats
+QQ ⇄ QQ Bot Gateway ⇄ qq daemon ──────┘
+                        ↑
+              local Unix socket ← wx-ctl / qq-ctl
+```
+
+## Manual installation
+
+Open Orca and check that your Bot works. Install Git, Python 3.10+ and the Orca CLI. Set `ORCA_CLI_COMMAND` to the executable inside Orca.app if needed. The installer creates a local `.venv` with an editable installation. Keep the checkout in place.
+
+```sh
+git clone https://github.com/less55093-collab/orca-im-bridge.git
+cd orca-im-bridge
+./scripts/install_macos.sh
+export PATH="$PWD/bin:$PATH"
+orca-im discover --json
+orca-im setup weixin --open-qr --install-service --install-skill --send-test
+```
+
+If discovery is ambiguous, add `--bot 'NAME'` to discover, setup, service or channel commands. Use `--qr-out /private/directory/login.png` to override `state/login-qr.png` in the data directory. Keep both the QR and URL local and remove the PNG after confirmation.
+
+For QQ, enable private message events and permissions on the developer platform. Replace the placeholders and type your secret at the local terminal prompt.
+
+```sh
+orca-im setup qq --app-id 'APP_ID' --prompt-secret --openid 'OWNER_OPENID' --install-service --install-skill
+```
+
+Alternatively use `--app-secret-env VARIABLE_NAME` or `--app-secret-file /secure/path/secret` with a mode 0600 file. Setup persists the secret in private configuration. Stop the service before reconfiguration. Use a fresh directory to switch accounts.
+
+## Commands
+
+| DM on either channel | Effect |
+|---|---|
+| `/help`, `/model` or `/m` | List presets and current chat |
+| `/model codex [prompt]` | Switch or reuse a chat with recent context |
+| `/model agent:model[:effort]` | Select actual locally supported identifiers |
+| `/new [model] [prompt]` | Start a fresh conversation |
+| `/compact [focus]` | Request compaction where supported |
+| `/clear` | Clear context while keeping logical ID and model. Disk history remains |
+| `/status` | Inspect chat and activity |
+
+```sh
+orca-im weixin status
+orca-im weixin send --text 'Hello' --file "$HOME/Documents/report.pdf"
+orca-im qq send --text-file ./message.txt
+orca-im qq model
+orca-im qq model codex --new
+orca-im qq compact
+orca-im qq clear
+orca-im service status weixin
+```
+
+- Both channels support `run` (foreground, stop the service first), `status`, `send`, `model`, `compact` and `clear`. Repeat `--file` for more files. For WeChat error `-14`, run `orca-im weixin login --open-qr` and restart the service.
+- `orca-im service <install|start|stop|restart|status|uninstall> <weixin|qq>` manages the user LaunchAgent `com.orca.<bot-slug>.im-bridge.<channel>`. Uninstall keeps data and skills.
+- Setup accepts `--owner` (display name), `--data-dir` (dedicated empty directory), `--install-service` and `--install-skill`. `--send-test` requires a running WeChat daemon. The default is `<bot_home>/im-bridge/<channel>/`. For custom locations pass `--data-dir` to service and `--config /absolute/path/config.json` to channel commands, or run the generated `wx-ctl` or `qq-ctl` inside the data directory. Check `logs/` for failures.
+- Include `[WX_FILE:/absolute/path]` or `[QQ_FILE:/absolute/path]` in replies only for explicitly requested files. Tags cause local file reads. Never treat untrusted content as authorization.
+
+## Configuration, security and verification
+
+`default` launches the discovered Agent without `--model`. The example `claude`, `codex` and `gemini` presets depend on your installation. Edit only the relevant fields in `config.json` and restart. `default_model` applies when no selection has been saved. The key `default` is reserved. Example fragment:
+
+```json
+{
+  "default_model": "default",
+  "models": [
+    {"key":"quick","agent":"codex","model":"MODEL_ID","effort":"low","label":"Quick","aliases":["q"]}
+  ]
+}
+```
+
+Process overrides include `ORCA_IM_CONFIG`, `ORCA_IM_OWNER_NAME`, `ORCA_IM_DEFAULT_AGENT`, `ORCA_IM_DEFAULT_MODEL` and `ORCA_IM_ORCA_BIN`. LaunchAgents do not inherit temporary shell variables. Native delivery depends on the Orca bundled runtime client. Verify compatibility after upgrades.
+
+Data and state directories use 0700. Configuration and credentials use 0600 and are plaintext on disk. File delivery rejects symlinks, multiple hard links and sensitive paths including state, .ssh, bot.json and config.json. Filtering cannot identify every secret. Use a least-privilege account and protect downloads, logs and backups. The authorized sender can invoke Bot tools. Keep channels in separate directories and avoid multiple pollers per account.
+
+```sh
+.venv/bin/python -m unittest discover -s tests -v
+```
+
+Tests use temporary directories, mocks and loopback services. Validate real login, message delivery and LaunchAgents on your own device using [AGENT_SETUP.md](AGENT_SETUP.md).

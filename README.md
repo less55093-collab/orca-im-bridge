@@ -1,0 +1,106 @@
+# Orca IM Bridge
+
+[English](README.en.md) · [智能体接入手册](AGENT_SETUP.md) · macOS · Python 3.10+ · MIT
+
+> **非官方项目**，与腾讯、微信、QQ 和 Orca 均无隶属或背书关系。桥接进程在你的 Mac 上直连平台，无第三方桥接中转。消息仍会交给平台及你配置的 Orca 模型和工具。仅限个人合法合规使用，请自行评估平台条款、账号和数据风险。
+
+## 把这句话发给想连接的 Orca Bot
+
+> 请按 https://raw.githubusercontent.com/less55093-collab/orca-im-bridge/main/AGENT_SETUP.md 为当前 Bot 接入个人微信。
+
+在 Mac 上扫码，在手机微信确认，再从微信发一句话。Bot 会探测自己的主工作区，安装本地服务和 Skill。无需手抄 UUID、开放公网端口或另配模型密钥。接 QQ 时将末尾的“个人微信”换成“QQ 官方机器人”，准备自己的 AppID 和 AppSecret。
+
+**QQ 首聊有风险。** 推荐指定 `--openid`。省略时，第一个有效私聊发送者将获得 Bot 访问权。只在机器人尚未公开且仅你能发消息时使用，绑定后核对身份。切勿在聊天中粘贴 AppSecret。
+
+## 两条通道有什么区别
+
+| 能力 | 微信 | QQ |
+|---|---|---|
+| 身份 | iLink 扫码锁定个人账号 | QQ 开放平台机器人，单一 OpenID |
+| 连接 | 长轮询、输入提示、AES 加密 CDN 媒体 | WebSocket、令牌刷新、URL 被拒后转义重试 |
+| 附件 | 图片、视频和文件，发送上限 100 MiB | 图文和文档，发送上限 3,700,000 字节 |
+| 限制 | 会话过期需重新扫码，主动消息可能需要先私聊 | 被动回复次数和时间有限，尽量为终答预留一次 |
+
+两条通道独立运行，均禁群聊，默认合并 1.2 秒内连发的气泡。执行中追问会请求取消旧轮次，已执行的外部操作不会撤回。桥接按 `itemId` 和 `sequence` 转发已完成的段落，结束时补发与去重。网络故障、平台限额和服务重启仍可能造成漏发或重复。
+
+```text
+微信 ⇄ iLink / CDN ⇄ weixin 进程 ─┐
+                                 ├─ Orca CLI + RuntimeClient ⇄ Bot 专属会话
+QQ ⇄ QQ Bot Gateway ⇄ qq 进程 ───┘
+                       ↑
+              本地 Unix socket ← wx-ctl / qq-ctl
+```
+
+## 手动安装
+
+打开 Orca，确保目标 Bot 可用。需要 Git、Python 3.10+ 和 Orca CLI。脚本在仓库内创建 `.venv` 并以 editable 模式安装，运行期间保留目录。找不到 CLI 时将 `ORCA_CLI_COMMAND` 指向 Orca.app 内的可执行文件。以下命令在仓库根目录执行。
+
+```sh
+git clone https://github.com/less55093-collab/orca-im-bridge.git
+cd orca-im-bridge
+./scripts/install_macos.sh
+export PATH="$PWD/bin:$PATH"
+orca-im discover --json
+orca-im setup weixin --open-qr --install-service --install-skill --send-test
+```
+
+多 Bot 环境无法定位时，在 discover、setup、service 或通道命令后加 `--bot '名称'`。微信也可用 `--qr-out /私有目录/login.png` 自选位置；默认写在数据目录 `state/login-qr.png`。二维码与链接只应在本地展示，确认后可删除 PNG。
+
+QQ 需要在开放平台启用单聊事件和相应权限。将下面占位符换成自己的值，在本机终端输入密钥。
+
+```sh
+orca-im setup qq --app-id 'APP_ID' --prompt-secret --openid 'OWNER_OPENID' --install-service --install-skill
+```
+
+也可选 `--app-secret-env VARIABLE_NAME` 或 `--app-secret-file /安全路径/secret`，文件请设为 0600。安装会把密钥保存在私有配置中。重新配置前先停服务，换账号请用全新数据目录。
+
+## 操作手册
+
+| 手机指令，两端通用 | 行为 |
+|---|---|
+| `/help`、`/model` 或 `/m` | 列出预设和当前会话 |
+| `/model codex [问题]` | 切换或复用模型会话，带上近期上下文 |
+| `/model agent:model[:effort]` | 使用本机支持的实际标识直切 |
+| `/new [模型] [首句]` | 新建空白会话 |
+| `/compact [重点]` | 请求压缩，支持程度取决于 Agent |
+| `/clear` | 清上下文，保留逻辑会话 ID 和模型，不删除磁盘历史 |
+| `/status` | 查询当前会话和运行状态 |
+
+```sh
+orca-im weixin status
+orca-im weixin send --text '你好' --file "$HOME/Documents/report.pdf"
+orca-im qq send --text-file ./message.txt
+orca-im qq model
+orca-im qq model codex --new
+orca-im qq compact
+orca-im qq clear
+orca-im service status weixin
+```
+
+- 两端均支持 `run`（前台运行，先停守护服务）、`status`、`send`、`model`、`compact`、`clear`。`--file` 可重复。微信报 `-14` 时执行 `orca-im weixin login --open-qr`，然后重启服务。
+- `orca-im service <install|start|stop|restart|status|uninstall> <weixin|qq>` 管理当前用户的 LaunchAgent。标签为 `com.orca.<bot-slug>.im-bridge.<channel>`。卸载只移除服务，数据与 Skill 保留。
+- `setup` 支持 `--owner`（显示名）、`--data-dir`（独立空目录）、`--install-service` 和 `--install-skill`。`--send-test` 需运行中的微信服务。默认目录为 `<bot_home>/im-bridge/<channel>/`。自定义目录时 service 也传 `--data-dir`，通道命令传 `--config /绝对路径/config.json` 或调用目录中的 `wx-ctl`、`qq-ctl`。查看 `logs/` 排障。
+- 自动回复可带 `[WX_FILE:/绝对路径]` 或 `[QQ_FILE:/绝对路径]`。只发送主人明确要求的文件。转发标签会触发本机读取，切勿把不可信输入视为授权。
+
+## 配置、边界与验证
+
+`default` 使用探测到的 Bot Agent，启动时省略 `--model`。`claude`、`codex`、`gemini` 是示例预设，实际可用性取决于安装。编辑 `config.json` 时保留其余字段，重启后生效。`default_model` 用于没有已存选择的新会话，`default` 为保留键。以下为配置片段。
+
+```json
+{
+  "default_model": "default",
+  "models": [
+    {"key":"quick","agent":"codex","model":"MODEL_ID","effort":"low","label":"Quick","aliases":["q"]}
+  ]
+}
+```
+
+进程可用 `ORCA_IM_CONFIG`、`ORCA_IM_OWNER_NAME`、`ORCA_IM_DEFAULT_AGENT`、`ORCA_IM_DEFAULT_MODEL` 和 `ORCA_IM_ORCA_BIN` 覆盖设置。LaunchAgent 不继承终端的临时变量。原生投递依赖 Orca 应用内置客户端，升级后若接口变化请重新验证。
+
+数据目录和 state 为 0700，配置和凭据为 0600，均为本机明文。附件拒绝符号链接、多硬链接、state、.ssh、bot.json 和 config.json 等敏感路径。过滤无法覆盖所有秘密，请使用最低权限账户，保护缓存、日志和备份。授权私聊等同于允许对方调用 Bot 的工具。两个通道各自绑定，请勿共用数据目录或让多个进程轮询同一账号。
+
+```sh
+.venv/bin/python -m unittest discover -s tests -v
+```
+
+测试使用临时目录、模拟接口和本地回环服务。真实扫码、平台投递和登录项启动需在自己的设备上验收。详见 [AGENT_SETUP.md](AGENT_SETUP.md)。
