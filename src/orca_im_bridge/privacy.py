@@ -1,7 +1,34 @@
 """Filesystem permissions and reparse point checks."""
 
+import ctypes as c
 import os
 import stat
+from ctypes import wintypes as w
+from functools import lru_cache
+
+
+@lru_cache(maxsize=1)
+def _apis():
+    # Bind lazily so POSIX imports never resolve Windows symbols.
+    adv = c.WinDLL("advapi32", use_last_error=True)
+    kernel = c.WinDLL("kernel32", use_last_error=True)
+    ptr = c.c_void_p
+    out = c.POINTER(ptr)
+    size = c.POINTER(w.DWORD)
+    signatures = (
+        (adv.OpenProcessToken, w.BOOL, [w.HANDLE, w.DWORD, c.POINTER(w.HANDLE)]),
+        (adv.GetTokenInformation, w.BOOL, [w.HANDLE, c.c_int, ptr, w.DWORD, size]),
+        (adv.ConvertSidToStringSidW, w.BOOL, [ptr, c.POINTER(w.LPWSTR)]),
+        (adv.ConvertStringSecurityDescriptorToSecurityDescriptorW, w.BOOL, [w.LPCWSTR, w.DWORD, out, size]),
+        (adv.SetFileSecurityW, w.BOOL, [w.LPCWSTR, w.DWORD, ptr]),
+        (adv.GetNamedSecurityInfoW, w.DWORD, [w.LPCWSTR, c.c_int, w.DWORD, out, out, out, out, out]),
+        (kernel.LocalFree, ptr, [ptr]),
+        (kernel.CloseHandle, w.BOOL, [w.HANDLE]),
+    )
+    for fn, result, params in signatures:
+        fn.restype = result
+        fn.argtypes = params
+    return adv, kernel
 
 
 def linked(info):
@@ -26,11 +53,7 @@ def restrict(path, mode):
         if stat.S_IMODE(path.stat().st_mode) != mode:
             raise ValueError("Cannot secure path")
         return
-    import ctypes as c
-    from ctypes import wintypes as w
-
-    adv = c.WinDLL("advapi32", use_last_error=True)
-    kernel = c.WinDLL("kernel32", use_last_error=True)
+    adv, kernel = _apis()
     flags = "OICI" if path.is_dir() else ""
     sddl = f"D:P(A;{flags};FA;;;{current_sid()})"
     desc = c.c_void_p()
@@ -44,11 +67,7 @@ def restrict(path, mode):
 
 
 def current_sid(token_class=1):
-    import ctypes as c
-    from ctypes import wintypes as w
-
-    adv = c.WinDLL("advapi32", use_last_error=True)
-    kernel = c.WinDLL("kernel32", use_last_error=True)
+    adv, kernel = _apis()
     token = w.HANDLE()
     if not adv.OpenProcessToken(w.HANDLE(-1), 8, c.byref(token)):
         raise c.WinError(c.get_last_error())
@@ -69,11 +88,7 @@ def current_sid(token_class=1):
 
 
 def windows_owned(path):
-    import ctypes as c
-    from ctypes import wintypes as w
-
-    adv = c.WinDLL("advapi32", use_last_error=True)
-    kernel = c.WinDLL("kernel32", use_last_error=True)
+    adv, kernel = _apis()
     owner = c.c_void_p()
     desc = c.c_void_p()
     error = adv.GetNamedSecurityInfoW(str(path), 1, 1, c.byref(owner), None, None, None, c.byref(desc))
@@ -89,4 +104,4 @@ def windows_owned(path):
         finally:
             kernel.LocalFree(sid)
     finally:
-        kernel.CloseHandle(desc)
+        kernel.LocalFree(desc)

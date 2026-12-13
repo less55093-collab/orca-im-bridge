@@ -753,7 +753,7 @@ class WeixinILinkClient:
                 if ret not in {0, None} or errcode not in {0, None}:
                     if _is_session_expired(response, ret, errcode):
                         logger.error(
-                            "Weixin iLink session expired (ret=%s errcode=%s); run wx-ctl login then restart; pausing 10m",
+                            "Weixin iLink session expired (ret=%s errcode=%s); stop service, run wx-ctl login, then start service; pausing 10m",
                             ret,
                             errcode,
                         )
@@ -799,7 +799,8 @@ class WeixinILinkClient:
 
     async def _save_media_bytes(self, data: bytes, filename: str) -> str:
         def write():
-            name = re.sub(r"[^\w.-]+", "_", Path(filename).name)[:64] or "media.bin"
+            clean = Path(re.sub(r"[^\w.-]+", "_", Path(filename).name) or "media.bin")
+            name = clean.stem[:48] + clean.suffix[:16]
             with cache_attachment(self.cache_dir, name) as (dest, stream):
                 stream.write(data)
             return str(dest)
@@ -1275,7 +1276,7 @@ async def qr_login(
             elif status == "confirmed":
                 account_id = str(status_resp.get("ilink_bot_id") or "")
                 token = str(status_resp.get("bot_token") or "")
-                base_url = str(status_resp.get("baseurl") or ILINK_BASE_URL)
+                base_url = str(status_resp.get("baseurl") or ILINK_BASE_URL).rstrip("/")
                 user_id = str(status_resp.get("ilink_user_id") or "")
                 ilink_host(base_url)
                 if not user_id.strip() or (expected_owner and expected_owner != user_id):

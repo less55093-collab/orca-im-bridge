@@ -84,7 +84,7 @@ class SetupTests(Fixture, unittest.TestCase):
         result = subprocess.run(program, cwd=self.root, capture_output=True, timeout=15)
         self.assertNotEqual(result.returncode, 0)
         self.assertNotIn(b"dedicated data", result.stderr)
-        self.assertIn(b"owner mismatch", result.stderr + (self.root / "logs/bridge.error.log").read_bytes())
+        self.assertIn(b"owner mismatch", (self.root / "logs/bridge.error.log").read_bytes())
 
     def test_interrupted_then_reused(self):
         with (
@@ -222,7 +222,8 @@ class SetupTests(Fixture, unittest.TestCase):
         self.assertEqual(tree.findtext(".//{*}RunLevel"), "LeastPrivilege")
         self.assertIn("-I -B", tree.findtext(".//{*}Arguments"))
         self.assertEqual(tree.findtext(".//{*}LogonTrigger/{*}UserId"), "user")
-        self.assertTrue(tree.findtext(".//{*}Command").endswith("pythonw.exe"))
+        gui = Path(sys.executable).with_name("pythonw.exe")
+        self.assertEqual(tree.findtext(".//{*}Command"), str(gui) if gui.is_file() else sys.executable)
         with (
             patch.object(winservice, "run", return_value=subprocess.CompletedProcess([], 0, xml)) as run,
             patch.object(winservice, "tool", return_value="whoami"),

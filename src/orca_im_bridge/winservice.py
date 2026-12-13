@@ -10,11 +10,14 @@ from xml.etree import ElementTree as ET
 from .config import atomic
 from .filelock import FileLock
 from .launchd import label
+from .orca import creation_flags
+from .privacy import linked
 
 
 def command(cfg):
+    gui = Path(sys.executable).with_name("pythonw.exe")
     return [
-        str(Path(sys.executable).with_name("pythonw.exe")),
+        str(gui) if gui.is_file() else sys.executable,
         "-I",
         "-B",
         "-m",
@@ -64,6 +67,7 @@ def tool(name):
 def run(cfg, action, *args, probe=False):
     return subprocess.run(
         [tool("schtasks"), "/" + action, "/TN", label(cfg), *args],
+        creationflags=creation_flags(),
         capture_output=probe,
         check=not probe,
         timeout=30,
@@ -97,19 +101,29 @@ def service(action, cfg):
     if action == "status":
         return run(cfg, "Query", "/V", "/FO", "LIST").returncode
     if exists and action in ("install", "stop", "restart", "uninstall"):
-        run(cfg, "End")
-        lock = FileLock(root / "state/bridge.lock")
-        for _ in range(40):
-            if lock.acquire():
-                lock.release()
-                break
-            time.sleep(0.2)
-        else:
-            raise RuntimeError("Service still stopping")
+        run(cfg, "End", probe=True)
+        state = root / "state"
+        if state.is_dir():
+            if linked(state.lstat()):
+                raise ValueError("Refusing linked state directory")
+            lock = FileLock(state / "bridge.lock")
+            for _ in range(40):
+                if lock.acquire():
+                    try:
+                        # Do not delete a newly started instance's endpoint.
+                        (state / "bridge.endpoint.json").unlink(missing_ok=True)
+                    finally:
+                        lock.release()
+                    break
+                time.sleep(0.2)
+            else:
+                raise RuntimeError("Service still stopping")
     if action == "uninstall" and exists:
         run(cfg, "Delete", "/F")
     if action == "install":
-        user = subprocess.check_output([tool("whoami")], encoding="oem").strip()
+        user = subprocess.check_output(
+            [tool("whoami")], encoding="oem", creationflags=creation_flags()
+        ).strip()
         path = root / "state/task.xml"
         atomic(path, render(cfg, user))
         try:

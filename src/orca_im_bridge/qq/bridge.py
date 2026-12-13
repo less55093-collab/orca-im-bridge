@@ -2225,10 +2225,6 @@ class OrcaQQBridge:
         return {"ok": not errors, "message_ids": ids, "errors": errors}
 
 
-def _setup_logging(verbose=False):
-    maintenance.setup_logging(LOGS_DIR, verbose)
-
-
 async def _ipc_call(payload, timeout=60.0):
     return await ipc.call(SOCKET_PATH, payload, timeout)
 
@@ -2285,7 +2281,6 @@ def main(argv=None) -> int:
 
     try:
         if args.command == "run":
-            _setup_logging(args.verbose)
             return asyncio.run(_run_daemon())
         if args.command == "logs":
             if not 1 <= args.lines <= 10000:
@@ -2324,7 +2319,10 @@ def main(argv=None) -> int:
         return 0 if response.get("ok") else 1
     except (RuntimeError, ValueError, OSError, *TIMEOUT_ERRORS, UnicodeError) as error:
         message = str(error) if type(error) is RuntimeError else type(error).__name__
-        print(f"QQ bridge: {message}", file=sys.stderr)
+        if args.command == "run" or sys.stderr is None:
+            logger.error("QQ bridge: %s: %s", type(error).__name__, error)
+        if sys.stderr is not None and (args.command != "run" or sys.stderr.isatty()):
+            print(f"QQ bridge: {message}", file=sys.stderr)
         return 1
 
 

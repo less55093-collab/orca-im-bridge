@@ -38,13 +38,13 @@ git remote get-url origin
 ```
 
 ```powershell
-.\scripts\install_windows.ps1
+powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\install_windows.ps1
 .\bin\orca-im.cmd discover --json
 ```
 
-Check exit codes. If Python or Orca is missing, use `ORCA_IM_PYTHON` or `ORCA_IM_ORCA_BIN` with a trusted executable. Never weaken machine-wide execution policy. Verify the discovered Bot, home and worktree. If needed add `--bot 'NAME'` after the channel, e.g. `setup weixin --bot 'Demo'`. No manual UUIDs. Check for an existing private configuration before starting. On both systems the default suffix is `orca-im-bridge/<bot-slug>/<channel>` under `~/Library/Application Support` (macOS) or `%LOCALAPPDATA%` (Windows). Linux foreground default is `~/.local/share` plus that suffix.
+Check exit codes. If Python or Orca is missing, use `ORCA_IM_PYTHON` or `ORCA_IM_ORCA_BIN` with a trusted executable. The installer uses `Bypass` only for the current PowerShell process and leaves global execution policy unchanged. Never weaken machine-wide policy. Verify the discovered Bot, home and worktree. If needed add `--bot 'NAME'` after the channel, e.g. `setup weixin --bot 'Demo'`. No manual UUIDs. Check for an existing private configuration before starting. On both systems the default suffix is `orca-im-bridge/<bot-slug>/<channel>` under `~/Library/Application Support` (macOS) or `%LOCALAPPDATA%` (Windows). Linux foreground default is `~/.local/share` plus that suffix.
 
-Below, `orca-im` means `./bin/orca-im` on macOS and `.\bin\orca-im.cmd` on Windows. If a skill is unmanaged, preserve it and omit `--install-skill`. If a service points elsewhere, stop and explain the conflict. Never remove data to fix a failed setup.
+Below, `orca-im` means `./bin/orca-im` on macOS and `& .\.venv\Scripts\python.exe -I -B -m orca_im_bridge` in Windows PowerShell. If a skill is unmanaged, preserve it and omit `--install-skill`. If a service points elsewhere, stop and explain the conflict. Never remove data to fix a failed setup.
 
 ## 2A. 微信 / WeChat
 
@@ -70,4 +70,4 @@ Substitute verified values. Alternatively use `--app-secret-env QQ_APP_SECRET`. 
 
 ## 3. 验收 / Verification
 
-Run `orca-im service status weixin` and `orca-im weixin status` (substitute `qq` for QQ). Verify a real phone reply to `/status` and one ordinary message. Distinguish a registered service, an online gateway and confirmed delivery. Inspect `logs/bridge.log` and `logs/bridge.error.log` locally. Report only the channel, Bot, verified steps, remaining checks and controller path. Use `wx-ctl` or `qq-ctl` with `.cmd` on Windows. A requested rollback uses `orca-im service uninstall weixin` or `orca-im service uninstall qq`. Preserve credentials, data, skills and unrelated services.
+Run `orca-im service status weixin` and `orca-im weixin status` (substitute `qq` for QQ). Verify a real phone reply to `/status` and one ordinary message. Distinguish a registered service, an online gateway and confirmed delivery. Inspect `logs/bridge.log`, `logs/bridge.error.log` and, on macOS, `logs/launchd.stderr.log` locally. Report only the channel, Bot, verified steps, remaining checks and controller path. On Windows use `wx-ctl.ps1` or `qq-ctl.ps1`, with a private UTF-8 `--text-file` for arbitrary content. Reserve `.cmd` for fixed manual commands. A requested rollback uses `orca-im service uninstall weixin` or `orca-im service uninstall qq`. Preserve credentials, data, skills and unrelated services.

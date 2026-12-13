@@ -2,19 +2,21 @@
 
 import argparse
 import asyncio
+import contextlib
 import getpass
 import json
+import logging
 import os
 import stat
 import subprocess
 import sys
 from pathlib import Path
 
-from . import __version__
+from . import __version__, maintenance
 from .config import TIMEOUT_ERRORS, atomic, load, prepare, private_dir, save
 from .discovery import discover
 from .filelock import FileLock
-from .privacy import linked, windows_owned
+from .privacy import check, linked, windows_owned
 from .service import preflight, service
 from .skill_installer import check_skill, install_controller, install_skill
 
@@ -85,6 +87,35 @@ def reusable(cfg):
         return False
     stored = json.loads(path.read_bytes())
     return bool(stored.get("token") and stored.get("user_id") == cfg["owner_user_id"])
+
+
+def recover_weixin(cfg):
+    """Recover the one confirmed, private account left before config.json was saved."""
+    from .weixin.ilink import ILINK_BASE_URL, ilink_host
+
+    root = Path(cfg["data_dir"])
+    accounts = root / "state/weixin/accounts"
+    if not accounts.is_dir():
+        return
+    matches = []
+    for path in accounts.glob("*.json"):
+        if path.name.endswith((".sync.json", ".context-tokens.json")):
+            continue
+        check(path.lstat(), 0o600, stat.S_ISREG)
+        data = json.loads(path.read_bytes())
+        if not isinstance(data, dict) or not all(
+            isinstance(data.get(k), str) and data[k].strip() for k in ("user_id", "token")
+        ):
+            continue
+        if path.stem in (".", "..") or any(c in path.stem for c in "/\\:"):
+            raise ValueError("Invalid account name")
+        base = ilink_host(str(data.get("base_url") or ILINK_BASE_URL).rstrip("/"))
+        matches.append((path.stem, data["user_id"], base))
+    if len(matches) > 1:
+        raise ValueError("Multiple confirmed WeChat accounts. Use a separate data directory")
+    if matches:
+        account, user, base = matches[0]
+        cfg.update(account_id=account, owner_user_id=user, allow_from=[user], base_url=base)
 
 
 def qr_options(parser):
@@ -172,7 +203,7 @@ async def send_test(cfg):
             status = await bridge._ipc_call({"action": "status"}, timeout=2)
             if status.get("ok"):
                 break
-        except (OSError, RuntimeError, *TIMEOUT_ERRORS):
+        except (OSError, RuntimeError, ValueError, *TIMEOUT_ERRORS):
             pass
         await asyncio.sleep(0.5)
     else:
@@ -236,6 +267,8 @@ def setup(args):
                 for k in ("allowed_openid", "owner_user_id", "app_id", "bot_home")
             ):
                 raise ValueError("Binding changed during setup. Retry")
+        elif marker.is_file() and args.channel == "weixin":
+            recover_weixin(cfg)
         else:
             atomic(marker, b"1")
         if args.channel == "weixin" and not reusable(cfg):
@@ -253,11 +286,39 @@ def setup(args):
     return 0
 
 
-def channel_main(channel, argv):
+def channel_bridge(channel):
     if channel == "qq":
         from .qq import bridge
     else:
         from .weixin import bridge
+    return bridge
+
+
+class StartupError(RuntimeError):
+    def __init__(self, root, cause):
+        self.root = root
+        super().__init__(f"{type(cause).__name__}: {cause}")
+
+
+def run_channel(path, channel, rest):
+    try:
+        cfg = load(path, channel)
+        prepare(path.parent)
+        with maintenance.setup_logging(path.parent / "logs", "--verbose" in rest):
+            bridge = channel_bridge(channel)
+            lock = (
+                FileLock(path.parent / "state/bridge.lock")
+                if channel == "weixin"
+                else contextlib.nullcontext()
+            )
+            with lock:
+                bridge.configure(load(path, channel) if channel == "weixin" else cfg)
+                return bridge.main(rest)
+    except Exception as exc:
+        raise StartupError(path.parent, exc) from exc
+
+
+def channel_main(channel, argv):
     options = argparse.ArgumentParser(add_help=False, allow_abbrev=False)
     options.add_argument("--config", type=Path, default=os.getenv("ORCA_IM_CONFIG") or None)
     options.add_argument("--bot")
@@ -272,7 +333,7 @@ def channel_main(channel, argv):
             "Options: --config PATH | --bot NAME"
             + ("; also: login [--open-qr] [--qr-out PNG] [--print-link]" if channel == "weixin" else "")
         )
-        return bridge.main(rest or ["--help"])
+        return channel_bridge(channel).main(rest or ["--help"])
     path = (
         Path(os.path.abspath(opts.config.expanduser()))
         if opts.config
@@ -280,18 +341,15 @@ def channel_main(channel, argv):
     )
     if is_login and not path.exists():
         raise ValueError("No configuration. Run orca-im setup weixin first")
+    if rest[0] == "run":
+        return run_channel(path, channel, rest)
     cfg = load(path, channel, env=not is_login)
     if is_login:
         with FileLock(path.parent / "state/bridge.lock"):
             login(cfg, args)
         print("Restart the service to load the new account token.")
         return 0
-    if rest[0] == "run":
-        prepare(path.parent)
-        if channel == "weixin":
-            with FileLock(path.parent / "state/bridge.lock"):
-                bridge.configure(load(path, channel))
-                return bridge.main(rest)
+    bridge = channel_bridge(channel)
     bridge.configure(cfg)
     return bridge.main(rest)
 
@@ -370,9 +428,17 @@ def main(argv=None):
         subprocess.SubprocessError,
         *TIMEOUT_ERRORS,
     ) as exc:
-        if sys.stderr is None:
-            import logging
-
+        if isinstance(exc, StartupError):
+            # Also handle config/permission failures before regular logging began.
+            try:
+                maintenance.log_startup_failure(exc.root, exc)
+            except (OSError, ValueError):
+                if sys.stderr is not None:
+                    print(f"Cannot initialize daemon log: {exc}", file=sys.stderr)
+                return 1
+            if sys.stderr is not None and sys.stderr.isatty():
+                print(f"orca-im: {exc}", file=sys.stderr)
+        elif sys.stderr is None:
             logging.error("Bridge failed: %s", exc)
         else:
             print(f"orca-im: {exc}", file=sys.stderr)

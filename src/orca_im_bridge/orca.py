@@ -6,6 +6,7 @@ import hashlib
 import json
 import logging
 import os
+import subprocess
 import sys
 import time
 import uuid
@@ -15,6 +16,12 @@ from typing import Any, Dict, Optional, Tuple
 logger = logging.getLogger("orca.im")
 ORCA_PIPE_DRAIN_TIMEOUT_SECONDS = 3.0
 ORCA_PROCESS_EXIT_TIMEOUT_SECONDS = 1.0
+
+
+def creation_flags():
+    if sys.platform == "win32":
+        return subprocess.CREATE_NO_WINDOW if hasattr(subprocess, "CREATE_NO_WINDOW") else 0x08000000
+    return 0
 
 
 async def native_call(
@@ -75,6 +82,7 @@ async def run_process(
         asyncio.create_subprocess_exec(
             *argv,
             cwd=str(home),
+            creationflags=creation_flags(),
             env=env,
             stdin=asyncio.subprocess.PIPE if input_bytes is not None else None,
             stdout=asyncio.subprocess.PIPE,

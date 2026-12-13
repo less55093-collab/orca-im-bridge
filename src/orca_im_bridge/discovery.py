@@ -9,8 +9,10 @@ import subprocess
 import sys
 from pathlib import Path
 
+from .orca import creation_flags
 
-def discover(bot=None, cwd=None):
+
+def find_orca():
     binary = next(
         (
             found
@@ -39,9 +41,28 @@ def discover(bot=None, cwd=None):
     if not binary:
         raise RuntimeError("Orca CLI not found")
 
+    return str(Path(binary).resolve())
+
+
+def discover(bot=None, cwd=None):
+    binary = find_orca()
+
     def query(*args):
-        raw = subprocess.check_output([binary, *args, "--json"], timeout=30)
-        return json.loads(raw)["result"]
+        try:
+            raw = subprocess.check_output(
+                [binary, *args, "--json"], timeout=30, creationflags=creation_flags()
+            )
+        except subprocess.CalledProcessError as error:
+            if not error.output:
+                raise
+            raw = error.output
+        response = json.loads(raw)
+        if response.get("ok") is False:
+            code = (response.get("error") or {}).get("code", "unknown")
+            raise RuntimeError(
+                f"Orca CLI returned {code}. Check that the desktop app is running for this user"
+            )
+        return response["result"]
 
     bots = query("bot", "list")["bots"]
     result = query("worktree", "ps", "--limit", "500")
@@ -85,5 +106,5 @@ def discover(bot=None, cwd=None):
         bot_home=str(home),
         worktree_id=homes[0]["worktreeId"],
         default_agent=selected["agent"],
-        orca_bin=str(Path(binary).resolve()),
+        orca_bin=binary,
     )

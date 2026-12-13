@@ -3,6 +3,8 @@
 import os
 import stat
 
+from .privacy import linked
+
 
 class FileLock:
     def __init__(self, path):
@@ -12,8 +14,11 @@ class FileLock:
     def acquire(self):
         if self.fd is not None:
             return False
-        if self.path.is_symlink():
-            raise ValueError("Refusing linked lock")
+        try:
+            if linked(self.path.lstat()):
+                raise ValueError("Refusing linked lock")
+        except FileNotFoundError:
+            pass
         fd = os.open(self.path, os.O_RDWR | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0), 0o600)
         try:
             info = os.fstat(fd)

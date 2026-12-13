@@ -114,7 +114,18 @@ class Setup(unittest.TestCase):
         with self.assertRaises(ValueError):
             skill_installer.install_skill(cfg)
         self.assertIn(
-            "Bot default", subprocess.check_output([str(skill_installer.controller(cfg)), "model"], text=True)
+            "Bot default",
+            subprocess.check_output(
+                [
+                    str(
+                        skill_installer.controller(cfg).with_suffix(".cmd")
+                        if os.name == "nt"
+                        else skill_installer.controller(cfg)
+                    ),
+                    "model",
+                ],
+                text=True,
+            ),
         )
         if os.name == "nt":
             return
@@ -183,7 +194,13 @@ class Setup(unittest.TestCase):
         responses = [
             {"qrcode": "id", "qrcode_img_content": "https://example.org/login"},
             {"status": "scaned_but_redirect", "redirect_host": "region.weixin.qq.com"},
-            {"status": "confirmed", "ilink_bot_id": "demo", "bot_token": "secret", "ilink_user_id": "owner"},
+            {
+                "status": "confirmed",
+                "ilink_bot_id": "demo",
+                "bot_token": "secret",
+                "ilink_user_id": "owner",
+                "baseurl": "https://region.weixin.qq.com/",
+            },
         ]
         root = self.home / "data/weixin"
         with (
@@ -205,6 +222,7 @@ class Setup(unittest.TestCase):
             if os.name != "nt":
                 self.assertEqual(path.stat().st_mode & 0o777, 0o600)
         cfg = config.load(root / "config.json", "weixin")
+        self.assertEqual(cfg["base_url"], "https://region.weixin.qq.com")
         self.assertNotIn("token", cfg)
         client = ilink.WeixinILinkClient(
             accounts_dir=root / "state/weixin/accounts",

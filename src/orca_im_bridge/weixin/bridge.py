@@ -541,6 +541,12 @@ class OrcaWeixinBridge:
                 )
                 return True
 
+            if spec.key == self.store.get_active_spec(peer_id).key and self._peer_lock(peer_id).locked():
+                if len(parts) >= 3 and parts[2].strip():
+                    await self._enqueue_turn(dataclasses.replace(event, text=parts[2].strip()))
+                else:
+                    await self.wx.send_text(peer_id, f"{BOT_NAME} 已在使用 {spec.label} ({spec.key})")
+                return True
             sid, _, created_new = await self._switch_model(peer_id, spec)
             # If user wrote `/model codex 顺便帮我看下...`, execute the trailing prompt immediately!
             trailing_prompt = parts[2].strip() if len(parts) >= 3 else ""
@@ -1809,10 +1815,6 @@ class OrcaWeixinBridge:
 # --- CLI Entrypoint ---
 
 
-def _setup_logging(verbose=False):
-    maintenance.setup_logging(LOGS_DIR, verbose)
-
-
 async def _ipc_call(payload, timeout=60.0):
     return await ipc.call(SOCKET_PATH, payload, timeout)
 
@@ -1868,7 +1870,6 @@ def main(argv=None) -> int:
     args = parser.parse_args(argv)
 
     if args.subcmd == "run":
-        _setup_logging(args.verbose)
         return asyncio.run(_run_daemon())
 
     if args.subcmd == "status":

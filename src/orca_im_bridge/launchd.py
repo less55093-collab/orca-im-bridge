@@ -40,7 +40,7 @@ def render(cfg):
             ThrottleInterval=15,
             EnvironmentVariables={"PATH": "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin"},
             StandardOutPath="/dev/null",
-            StandardErrorPath="/dev/null",
+            StandardErrorPath=str(root / "logs/launchd.stderr.log"),
             Umask=0o077,
         )
     )

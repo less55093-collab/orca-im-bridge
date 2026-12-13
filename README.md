@@ -33,7 +33,7 @@ QQ ⇄ QQ Bot Gateway ⇄ qq 进程 ───┘
 
 ## 手动安装
 
-打开 Orca，确保目标 Bot 可用。需要 Git、Python 3.10+ 和 Orca CLI。脚本在仓库内创建 `.venv` 并以 editable 模式安装，运行期间保留目录。找不到 CLI 时将 `ORCA_CLI_COMMAND` 指向 Orca.app 内的可执行文件。以下命令在仓库根目录执行。
+打开 Orca，确保目标 Bot 可用。需要 Git、Python 3.10+ 和 Orca CLI。脚本在仓库内创建 `.venv` 并以 editable 模式安装，运行期间保留目录。找不到 CLI 时可将 `ORCA_IM_ORCA_BIN` 指向可信的可执行文件。macOS 使用 Orca.app 内的 CLI，Windows 常见位置为 `%LOCALAPPDATA%\Programs\Orca\resources\bin\orca.exe`。以下命令在仓库根目录执行。
 
 **macOS**
 
@@ -51,17 +51,17 @@ orca-im setup weixin --open-qr --install-service --install-skill --send-test
 ```powershell
 git clone https://github.com/less55093-collab/orca-im-bridge.git
 cd orca-im-bridge
-.\scripts\install_windows.ps1
+powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\install_windows.ps1
 $env:Path = "$PWD\bin;$env:Path"
 orca-im.cmd discover --json
 orca-im.cmd setup weixin --open-qr --install-service --install-skill --send-test
 ```
 
-Windows 请在用户图形桌面运行，默认使用当前用户的普通权限登录任务。下文命令也可用 `orca-im.cmd`。多 Bot 时把参数放在子命令与通道之后，例如 `discover --bot 'Demo'`、`setup weixin --bot 'Demo'`、`service status qq --bot 'Demo'` 或 `qq status --bot 'Demo'`。
+安装命令中的 `Bypass` 只对本次 PowerShell 进程生效，不修改系统全局执行策略。请在 Windows 用户图形桌面运行，默认使用当前用户的普通权限登录任务。下文命令也可用 `orca-im.cmd`。多 Bot 时把参数放在子命令与通道之后，例如 `discover --bot 'Demo'`、`setup weixin --bot 'Demo'`、`service status qq --bot 'Demo'` 或 `qq status --bot 'Demo'`。
 
 弹窗后手机扫码确认。Agent 应保持命令运行至少 10 分钟，中断后重跑同一条命令，已匹配的本地凭据会复用。首次登录可能尚无上下文，此时 `--send-test` 提示先发 `/status`，安装仍成功，测试消息尚未发出。手机发完后再用 `orca-im weixin send --text '你好'`。预览或重定向默认隐藏链接和 ASCII 码，仅在私密终端才可显式加 `--print-link`。
 
-多 Bot 环境无法定位时，在 discover、setup、service 或通道命令后加 `--bot '名称'`。微信也可用 `--qr-out /私有目录/login.png` 自选位置；默认写在数据目录 `state/login-qr.png`。二维码与链接只应在本地展示，确认后可删除 PNG。
+微信也可用 `--qr-out /私有目录/login.png` 自选位置；默认写在数据目录 `state/login-qr.png`。二维码与链接只应在本地展示，确认后可删除 PNG。
 
 QQ 需要在开放平台启用单聊事件和相应权限。将下面占位符换成自己的值，在本机终端输入密钥。
 
@@ -96,7 +96,7 @@ orca-im service status weixin
 
 - 两端均支持 `run`（前台运行，先停守护服务）、`status`、`send`、`model`、`compact`、`clear`。`--file` 可重复。微信报 `-14` 时先停止服务，执行 `orca-im weixin login --open-qr`，然后重启服务。
 - `orca-im service <install|start|stop|restart|status|uninstall> <weixin|qq>` 管理当前用户的 LaunchAgent / Windows Task Scheduler。标签为 `com.orca.<bot-slug>.im-bridge.<channel>`。卸载只移除服务，数据与 Skill 保留。
-- `setup` 支持 `--owner`（显示名）、`--data-dir`（独立空目录）、`--install-service` 和 `--install-skill`。`--send-test` 需运行中的微信服务。默认目录为 `<base>/orca-im-bridge/<bot-slug>/<channel>/`。自定义目录时 service 也传 `--data-dir`，通道命令传 `--config /绝对路径/config.json` 或调用目录中的 `wx-ctl`、`qq-ctl`。查看 `logs/` 排障。
+- `setup` 支持 `--owner`（显示名）、`--data-dir`（独立空目录）、`--install-service` 和 `--install-skill`。`--send-test` 需运行中的微信服务。默认目录为 `<base>/orca-im-bridge/<bot-slug>/<channel>/`。自定义目录时 service 也传 `--data-dir`，通道命令传 `--config /绝对路径/config.json` 或调用目录中的 `wx-ctl`、`qq-ctl`。启动失败先看 `logs/bridge.error.log`，macOS 另有 `logs/launchd.stderr.log`。
 - 自动回复可带 `[WX_FILE:/绝对路径]` 或 `[QQ_FILE:/绝对路径]`。只发送主人明确要求的文件。转发标签会触发本机读取，切勿把不可信输入视为授权。
 
 ## 配置、边界与验证
@@ -118,7 +118,7 @@ macOS 数据目录和 state 为 0700，配置和凭据为 0600，均为本机明
 
 ### 平台与运维
 
-- `<base>` 在 macOS 为 `~/Library/Application Support`，Windows 为 `%LOCALAPPDATA%`，Linux 前台模式为 `~/.local/share`。旧目录不会自动迁移，升级先停旧服务，使用 `--data-dir` 指定旧目录，通道命令用 `--config`。Windows 私有 ACL 保护数据和令牌，控制端口随机且仅绑定本机 127.0.0.1，快捷命令为 `wx-ctl.cmd`、`qq-ctl.cmd`。macOS 用私有 Unix socket。
+- `<base>` 在 macOS 为 `~/Library/Application Support`，Windows 为 `%LOCALAPPDATA%`，Linux 前台模式为 `~/.local/share`。旧目录不会自动迁移，升级先停旧服务，使用 `--data-dir` 指定旧目录，通道命令用 `--config`。Windows 私有 ACL 保护数据和令牌，控制端口随机且仅绑定本机 127.0.0.1，自动化使用 `wx-ctl.ps1`、`qq-ctl.ps1`，`.cmd` 仅供手动运行固定命令。长文本或外部内容优先用 `--text-file` 传入私有 UTF-8 文件。macOS 用私有 Unix socket。
 - `run --verbose` 开启诊断。`send --to ID` 仍只能发给主人。QQ 的 status、model、compact、clear 也支持 `--to`。`qq logs [--error] [--follow] [--lines N]` 查看轮转日志，每份 2 MiB，保留 3 份备份。每天清理过期下载，`cache_days` 默认 7 天。`allow_fake_ip` 默认 false，仅在可信本地 DNS 代理确实需要 QQ CDN 合成地址时开启。
 - `ORCA_IM_APP_ID`、`ORCA_IM_APP_SECRET` 为 QQ 接入提供默认值。`ORCA_IM_PYTHON` 选择安装解释器，`ORCA_IM_VENV` 选择安装脚本与包装器使用的环境。Bot 更换 Agent 后需停服务重跑 setup，或更新 `default_agent` 后重启。模型沿用所选 Agent 的默认值。
 - Windows 测试命令的解释器换成 `.venv\Scripts\python.exe`。
