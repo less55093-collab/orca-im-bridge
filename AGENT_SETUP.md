@@ -70,4 +70,11 @@ Substitute verified values. Alternatively use `--app-secret-env QQ_APP_SECRET`. 
 
 ## 3. 验收 / Verification
 
-Run `orca-im service status weixin` and `orca-im weixin status` (substitute `qq` for QQ). Verify a real phone reply to `/status` and one ordinary message. Distinguish a registered service, an online gateway and confirmed delivery. Inspect `logs/bridge.log`, `logs/bridge.error.log` and, on macOS, `logs/launchd.stderr.log` locally. Report only the channel, Bot, verified steps, remaining checks and controller path. On Windows use `wx-ctl.ps1` or `qq-ctl.ps1`, with a private UTF-8 `--text-file` for arbitrary content. Reserve `.cmd` for fixed manual commands. A requested rollback uses `orca-im service uninstall weixin` or `orca-im service uninstall qq`. Preserve credentials, data, skills and unrelated services.
+Run `orca-im service status weixin` and `orca-im weixin status` (substitute `qq` for QQ). Verify a real phone reply to `/status` and one ordinary message. Distinguish a registered service, an online gateway and confirmed delivery. Inspect `logs/bridge.log`, `logs/bridge.error.log` and, on macOS, `logs/launchd.stderr.log` locally. Report only the channel, Bot, verified steps, remaining checks and controller path. A requested rollback uses `orca-im service uninstall weixin` or `orca-im service uninstall qq`. Preserve credentials, data, skills and unrelated services.
+
+On Windows, run the matching command from that channel's data directory. `Bypass` applies only to the new PowerShell process. Keep the system policy unchanged. For arbitrary message content, replace `status` with `send --text-file 'message.txt'` using a private UTF-8 file. Reserve `.cmd` for fixed manual commands.
+
+```powershell
+powershell -NoProfile -ExecutionPolicy Bypass -File '.\wx-ctl.ps1' status
+powershell -NoProfile -ExecutionPolicy Bypass -File '.\qq-ctl.ps1' status
+```

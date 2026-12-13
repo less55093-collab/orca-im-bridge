@@ -436,7 +436,7 @@ def main(argv=None):
                 if sys.stderr is not None:
                     print(f"Cannot initialize daemon log: {exc}", file=sys.stderr)
                 return 1
-            if sys.stderr is not None and sys.stderr.isatty():
+            if sys.stderr is not None:
                 print(f"orca-im: {exc}", file=sys.stderr)
         elif sys.stderr is None:
             logging.error("Bridge failed: %s", exc)

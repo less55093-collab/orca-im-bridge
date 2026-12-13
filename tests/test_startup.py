@@ -2,6 +2,7 @@
 
 import asyncio
 import ctypes
+import io
 import os
 import plistlib
 import stat
@@ -109,6 +110,47 @@ class Startup(unittest.TestCase):
             gui = self.root / "pythonw.exe"
             gui.touch()
             self.assertEqual(winservice.command(self.cfg)[0], str(gui))
+
+    def test_windows_skill_uses_process_policy_for_both_channels(self):
+        for channel, name in (("weixin", "wx-ctl"), ("qq", "qq-ctl")):
+            cfg = dict(self.cfg, channel=channel, data_dir=str(self.root / "O'Neil 张"))
+            with patch.object(skill_installer, "os", SimpleNamespace(name="nt")):
+                rendered = skill_installer.render(cfg)
+            script = str(Path(cfg["data_dir"]) / (name + ".ps1")).replace("'", "''")
+            prefix = f"powershell -NoProfile -ExecutionPolicy Bypass -File '{script}' "
+            commands = rendered.split("```powershell\n")[1].split("```")[0].splitlines()
+            self.assertEqual(len(commands), 6)
+            for line in commands:
+                self.assertTrue(line.startswith(prefix), line)
+            self.assertIn("--text-file", rendered)
+
+    def test_optional_cmd_encoding_fallback_preserves_primary_controller(self):
+        with (
+            patch.object(skill_installer, "os", SimpleNamespace(name="nt")),
+            patch.object(sys, "executable", r"C:\测试\python.exe"),
+            patch.object(
+                skill_installer.codecs,
+                "encode",
+                side_effect=UnicodeEncodeError("mbcs", "测试", 0, 2, "unmappable"),
+            ),
+        ):
+            path = skill_installer.install_controller(self.cfg)
+        self.assertEqual(path.suffix, ".ps1")
+        self.assertIn(r"C:\测试\python.exe", path.read_text(encoding="utf-8-sig"))
+        self.assertIn(r"C:\测试\python.exe", path.with_suffix(".cmd").read_text(encoding="utf-8"))
+
+    def test_redirected_run_errors_reach_both_stderr_and_log(self):
+        for channel, mod in [("weixin", wx), ("qq", qq)]:
+            config.save(self.path, dict(self.cfg, channel=channel))
+            reason = f"{channel} startup failed"
+            redirected = io.StringIO()
+            with (
+                patch.object(sys, "stderr", redirected),
+                patch.object(mod, "_run_daemon", side_effect=RuntimeError(reason)),
+            ):
+                self.assertEqual(cli.main([channel, "run", "--config", str(self.path)]), 1)
+            self.assertIn(reason, redirected.getvalue())
+            self.assertIn(reason, (self.root / "logs/bridge.error.log").read_text(encoding="utf-8"))
 
     def test_failure_logged_without_console(self):
         logfile = self.root / "logs/bridge.error.log"

@@ -118,10 +118,18 @@ On macOS data and state directories use 0700. Configuration and credentials use 
 
 ### Platform details
 
-- `<base>` is `~/Library/Application Support` on macOS, `%LOCALAPPDATA%` on Windows and `~/.local/share` for Linux foreground mode. Older setups remain in place. Pass the previous directory via `--data-dir` and use `--config` for controllers. Stop the previous daemon before upgrading. Windows data uses a private ACL. The Windows control endpoint uses a random port on 127.0.0.1 and a private token. Use `wx-ctl.ps1` and `qq-ctl.ps1` for automation. Reserve `.cmd` for manual fixed commands. Prefer `--text-file` and a private UTF-8 file for long or external text. macOS uses a private Unix socket.
+- `<base>` is `~/Library/Application Support` on macOS, `%LOCALAPPDATA%` on Windows and `~/.local/share` for Linux foreground mode. Older setups remain in place. Pass the previous directory via `--data-dir` and use `--config` for controllers. Stop the previous daemon before upgrading. Windows data uses a private ACL. The Windows control endpoint uses a random port on 127.0.0.1 and a private token. macOS uses a private Unix socket.
 - `run --verbose` enables diagnostics. `send --to ID` stays restricted to the owner. QQ also accepts `--to` for status, model, compact and clear. `qq logs [--error] [--follow] [--lines N]` reads rotating logs (2 MiB, three backups). Download cleanup runs daily, `cache_days` defaults to 7. `allow_fake_ip` defaults to false. Enable it only if your trusted local DNS proxy requires synthetic QQ CDN addresses.
 - `ORCA_IM_APP_ID` and `ORCA_IM_APP_SECRET` provide QQ setup defaults. `ORCA_IM_PYTHON` selects the installer interpreter, `ORCA_IM_VENV` selects the installer and wrapper environment. If your Bot changes Agent, stop the service and rerun setup or update `default_agent` and restart. The selected Agent supplies its default model.
-- On Windows use `.venv\Scripts\python.exe` for the test command below.
+
+On Windows, run the matching command from that channel's data directory. `Bypass` applies only to the new PowerShell process. Keep the system policy unchanged. For arbitrary message content, replace `status` with `send --text-file 'message.txt'` using a private UTF-8 file. Reserve `.cmd` for fixed manual commands.
+
+```powershell
+powershell -NoProfile -ExecutionPolicy Bypass -File '.\wx-ctl.ps1' status
+powershell -NoProfile -ExecutionPolicy Bypass -File '.\qq-ctl.ps1' status
+```
+
+On Windows use `.venv\Scripts\python.exe` for the test command below.
 
 ```sh
 .venv/bin/python -m unittest discover -s tests -v

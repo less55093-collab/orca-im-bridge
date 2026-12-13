@@ -118,10 +118,18 @@ macOS 数据目录和 state 为 0700，配置和凭据为 0600，均为本机明
 
 ### 平台与运维
 
-- `<base>` 在 macOS 为 `~/Library/Application Support`，Windows 为 `%LOCALAPPDATA%`，Linux 前台模式为 `~/.local/share`。旧目录不会自动迁移，升级先停旧服务，使用 `--data-dir` 指定旧目录，通道命令用 `--config`。Windows 私有 ACL 保护数据和令牌，控制端口随机且仅绑定本机 127.0.0.1，自动化使用 `wx-ctl.ps1`、`qq-ctl.ps1`，`.cmd` 仅供手动运行固定命令。长文本或外部内容优先用 `--text-file` 传入私有 UTF-8 文件。macOS 用私有 Unix socket。
+- `<base>` 在 macOS 为 `~/Library/Application Support`，Windows 为 `%LOCALAPPDATA%`，Linux 前台模式为 `~/.local/share`。旧目录不会自动迁移，升级先停旧服务，使用 `--data-dir` 指定旧目录，通道命令用 `--config`。Windows 私有 ACL 保护数据和令牌，控制端口随机且仅绑定本机 127.0.0.1。macOS 用私有 Unix socket。
 - `run --verbose` 开启诊断。`send --to ID` 仍只能发给主人。QQ 的 status、model、compact、clear 也支持 `--to`。`qq logs [--error] [--follow] [--lines N]` 查看轮转日志，每份 2 MiB，保留 3 份备份。每天清理过期下载，`cache_days` 默认 7 天。`allow_fake_ip` 默认 false，仅在可信本地 DNS 代理确实需要 QQ CDN 合成地址时开启。
 - `ORCA_IM_APP_ID`、`ORCA_IM_APP_SECRET` 为 QQ 接入提供默认值。`ORCA_IM_PYTHON` 选择安装解释器，`ORCA_IM_VENV` 选择安装脚本与包装器使用的环境。Bot 更换 Agent 后需停服务重跑 setup，或更新 `default_agent` 后重启。模型沿用所选 Agent 的默认值。
-- Windows 测试命令的解释器换成 `.venv\Scripts\python.exe`。
+
+Windows 下请在对应通道的数据目录中执行以下命令之一。`Bypass` 仅对本次 PowerShell 进程生效，不修改系统执行策略。发送任意消息正文时，将 `status` 换成 `send --text-file 'message.txt'`，文件使用 UTF-8 编码且仅限本人读取。`.cmd` 仅供手动运行固定命令。
+
+```powershell
+powershell -NoProfile -ExecutionPolicy Bypass -File '.\wx-ctl.ps1' status
+powershell -NoProfile -ExecutionPolicy Bypass -File '.\qq-ctl.ps1' status
+```
+
+Windows 测试命令的解释器换成 `.venv\Scripts\python.exe`。
 
 ```sh
 .venv/bin/python -m unittest discover -s tests -v

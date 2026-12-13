@@ -2321,7 +2321,7 @@ def main(argv=None) -> int:
         message = str(error) if type(error) is RuntimeError else type(error).__name__
         if args.command == "run" or sys.stderr is None:
             logger.error("QQ bridge: %s: %s", type(error).__name__, error)
-        if sys.stderr is not None and (args.command != "run" or sys.stderr.isatty()):
+        if sys.stderr is not None:
             print(f"QQ bridge: {message}", file=sys.stderr)
         return 1
 
