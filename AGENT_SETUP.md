@@ -1,6 +1,6 @@
 # Agent setup · 当前 Orca Bot 一句话接入
 
-Use the owner's language. Install only the channel they requested, in their interactive macOS or Windows session. Never send a QR code, link, secret, raw config or log to a model or chat. The owner must confirm the WeChat login on their phone or supply QQ credentials locally.
+Use the owner's language. Install only the requested channel. Keep all codes, links, secrets, raw configuration and logs out of models, task messages and terminal output. Never share login codes for WeChat or personal accounts. The only QR delivery exception is the explicit one-time QQ **bot** option in §2B to this Bot's verified WeChat owner. The owner must personally authorize the connection.
 
 ## 1. 识别与准备 / Preflight
 
@@ -60,17 +60,56 @@ Run in the background with a 15-minute timeout. Prompt the owner as soon as the 
 
 ## 2B. QQ 官方机器人 / QQ
 
-确认 QQ 已启用单聊事件并允许主人使用。优先使用主人确认的 AppID 和 OpenID。让主人在本机私有文件中保存 AppSecret，仅提供路径。也可使用已注入的环境变量名，或由主人在本人终端用 `--prompt-secret` 输入。切勿索要密钥正文或把密钥写入脚本、终端参数或聊天。
+### 首次扫码 / First-time pairing
+
+确认主人已在本机准备好手机 QQ，停止录屏和屏幕共享，检查没有现有 QQ 配置或运行中的同通道桥接。使用带 Tk 的 Python，在上面的持久安装目录执行对应命令。多个 Bot 时，在 `qq` 后加 `--bot 'NAME'`。仅测试前台时去掉安装服务和 Skill 的两个参数，成功后用同一解释器运行 `orca-im qq run`。
+
+**Windows PowerShell**
+
+```powershell
+& .\.venv\Scripts\python.exe -I -m pip install -e '.[qq-qr]'
+if ($LASTEXITCODE) { throw 'QQ SDK installation failed' }
+& .\.venv\Scripts\python.exe -I -B -m orca_im_bridge setup qq --pair-qr --install-service --install-skill
+```
+
+**macOS**
+
+```sh
+.venv/bin/python -m pip install -e '.[qq-qr]'
+./bin/orca-im setup qq --pair-qr --install-service --install-skill
+```
+
+Use a single process with a timeout longer than five minutes. Wait until the owner is ready before launching. Ask them to scan the local window with their own QQ, confirm on the phone, then click the desktop confirmation only if they personally authorized it. Never capture the window, click for them or request a screenshot. The [official SDK](https://github.com/tencent-connect/qqbot-agent-sdk) supplies the scanner's OpenID. The bridge validates it and checks the bot credentials before saving. Optional `--app-id` and `--openid` are match checks only. Missing or conflicting identity, expiry, cancellation or a failed check must stop setup. Never fall back to first-DM binding. Confirm the process exited before retrying. If credentials were saved but service installation failed, preserve them and troubleshoot the service separately.
+
+### 仅本人微信私聊领取 / Optional delivery to the bound WeChat owner
+
+默认用上方本机窗口。仅当主人在此 Bot 已绑定的唯一微信私聊中主动要求、了解聊天记录可能留存图片和转发风险，并明确同意本次图片和独立确认消息后，才可使用以下选项。使用上方已装 `qq-qr` 的持久环境，跳过本机扫码命令。核对 Bot 名称，检查没有其他 QQ 服务、配对进程或配置。等主人准备好再启动一次。
+
+```text
+orca-im setup qq --bot 'NAME' --pair-qr-weixin
+```
+
+1. 程序核对同一 Bot 的默认微信目录、单一主人、禁用群聊、在线绑定和有效私聊上下文。仅通过现有微信服务发送本次官方机器人配对图片。私有临时文件在投递返回、异常或取消时清理。不得截图、查看临时目录内容、转发、手动补发、改收件人或改用其他 Bot。
+2. 主人用本人 QQ 扫码并在手机确认。凭据校验及临时 QQ 网关连接成功后，原微信私聊会另收到一次确认指令。仅当主人刚亲自授权时，才把指令最后一行原样发给该 QQ 机器人。不要发回微信、聊天模型或任务。群聊和非扫码者无效。收到错误确认、绑定变化、超时或无法核实时停止，不得改为首聊绑定。五分钟内完成整个流程。失败后须经主人再次明确同意才可重试，旧图可能仍在聊天记录中。
+3. 绑定成功后用 `orca-im qq --bot 'NAME' run` 前台运行，再验收两条私聊回复。若授权安装常驻服务，在持久目录运行 `orca-im service install qq --bot 'NAME'`，避免同时启动两个实例。不要改动或重启微信服务。
+
+Use this option only for a single explicitly approved QQ bot pairing. The existing WeChat daemon receives one image request and, after the scan, a separate confirmation instruction. Only the SDK-reported scanner can confirm by sending that exact line to the QQ bot. Keep the instruction private. Never substitute a personal login code or send an authorization link.
+
+### 手动配置 / Manual setup
+
+确认 QQ 已启用单聊事件并允许主人使用。使用主人确认的 AppID 和 OpenID。让主人在本机私有文件中保存 AppSecret，仅提供路径。也可使用已注入的环境变量名，或由主人在本人终端用 `--prompt-secret` 输入。切勿索要密钥正文或把密钥写入脚本、终端参数或聊天。
 
 ```text
 orca-im setup qq --app-id 'APP_ID' --app-secret-file 'PRIVATE_FILE' --openid 'OWNER_OPENID' --install-service --install-skill
 ```
 
-Substitute verified values. Alternatively use `--app-secret-env QQ_APP_SECRET`. Only omit `--openid` after confirming the owner is the sole possible sender. The first valid DM grants Bot access. Have them send `/status` immediately. Check `gateway_connected` and `app_id`, then verify `waiting_for_first_dm` clears and the masked peer matches. Stop this service on an unexpected binding without erasing the binding.
+Substitute verified values. Alternatively use `--app-secret-env QQ_APP_SECRET`. Always supply `--openid` for manual agent setup. Omitting it on a fresh manual installation grants Bot access to the first valid private sender.
 
 ## 3. 验收 / Verification
 
-Run `orca-im service status weixin` and `orca-im weixin status` (substitute `qq` for QQ). Verify a real phone reply to `/status` and one ordinary message. Distinguish a registered service, an online gateway and confirmed delivery. Inspect `logs/bridge.log`, `logs/bridge.error.log` and, on macOS, `logs/launchd.stderr.log` locally. Report only the channel, Bot, verified steps, remaining checks and controller path. A requested rollback uses `orca-im service uninstall weixin` or `orca-im service uninstall qq`. Preserve credentials, data, skills and unrelated services.
+For QQ, check locally that private message events are enabled, `gateway_connected` is true, `waiting_for_first_dm` is absent or false and the expected account is bound. Filter output locally to booleans. Keep identifiers, paths and raw status private. Stop only the affected service if the binding is unexpected, preserving the configuration.
+
+Run `orca-im service status weixin` and `orca-im weixin status` (substitute `qq` for QQ). Verify a real phone reply to `/status` and one ordinary message. Distinguish a registered service, an online gateway and confirmed delivery. Inspect `logs/bridge.log`, `logs/bridge.error.log` and, on macOS, `logs/launchd.stderr.log` locally. Report only the channel, Bot, verified steps, remaining checks and relative controller filename. A requested rollback uses `orca-im service uninstall weixin` or `orca-im service uninstall qq`. Preserve credentials, data, skills and unrelated services.
 
 On Windows, run the matching command from that channel's data directory. `Bypass` applies only to the new PowerShell process. Keep the system policy unchanged. For arbitrary message content, replace `status` with `send --text-file 'message.txt'` using a private UTF-8 file. Reserve `.cmd` for fixed manual commands.
 

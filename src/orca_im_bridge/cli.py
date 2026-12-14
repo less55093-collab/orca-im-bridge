@@ -225,10 +225,37 @@ async def send_test(cfg):
     print("Test message sent")
 
 
+class _PairingSetup:
+    failure = "QQ pairing failed during setup preparation."
+
+
 def setup(args):
+    if args.channel != "qq" or not (args.pair_qr or args.pair_qr_weixin):
+        return _setup(args)
+    from .qq.pair_qq import PairingError
+
+    # Paths, subprocess arguments and system errors can contain private data.
+    pairing = _PairingSetup()
+    try:
+        return _setup(args, pairing)
+    except PairingError:
+        raise
+    except Exception:
+        raise PairingError(pairing.failure) from None
+
+
+def _setup(args, pairing=None):
     info = discover(args.bot)
     root = location(info, args.channel, args.data_dir)
     path = root / "config.json"
+    via_weixin = args.channel == "qq" and args.pair_qr_weixin
+    if pairing:
+        from .qq.pair_qq import PairingError, pair
+
+        if via_weixin and args.data_dir:
+            raise PairingError("WeChat delivery requires the Bot's default channel directories")
+        if os.path.lexists(path):
+            raise PairingError("QQ QR pairing requires a new configuration. Existing configuration preserved.")
     if root == Path(info["bot_home"]).resolve() or (not path.exists() and not resumable(root)):
         raise ValueError("Use a dedicated empty data directory")
     cfg = load(path, args.channel, env=False) if path.exists() else {}
@@ -246,7 +273,8 @@ def setup(args):
     cfg.setdefault("models", [{"key": a, "agent": a} for a in ("claude", "codex", "gemini")])
     if args.channel == "qq":
         cfg.setdefault("allow_fake_ip", False)
-        qq_setup(cfg, args)
+        if not pairing:
+            qq_setup(cfg, args)
     if args.install_skill:
         check_skill(cfg)
     if args.install_service:
@@ -260,7 +288,17 @@ def setup(args):
     prepare(root)
     marker = root / ".orca-im-bridge-init"
     with FileLock(root / "state/bridge.lock"):
-        if path.exists():
+        if pairing:
+            if os.path.lexists(path):
+                raise PairingError("QQ configuration appeared during setup")
+            cfg = pair(
+                cfg, expected_app=args.app_id, expected_owner=args.openid,
+                weixin_root=location(info, "weixin", None) if via_weixin else None,
+            )
+            if os.path.lexists(path):
+                raise PairingError("QQ configuration appeared during pairing")
+            pairing.failure = "QQ pairing failed while saving configuration. Check local state before retrying."
+        elif path.exists():
             latest = load(path, args.channel, env=False)
             if any(
                 latest.get(k) and latest[k] != cfg.get(k)
@@ -275,14 +313,26 @@ def setup(args):
             login(cfg, args)
         else:
             save(path, cfg)
+        if pairing:
+            pairing.failure = "QQ pairing saved but setup cleanup failed."
         marker.unlink(missing_ok=True)
-    print("Controller:", install_controller(cfg))
+    if pairing:
+        pairing.failure = "QQ pairing saved but controller setup failed."
+    controller = install_controller(cfg)
+    print("Controller ready." if pairing else f"Controller: {controller}")
     if args.install_skill:
-        print("Skill:", install_skill(cfg))
+        if pairing:
+            pairing.failure = "QQ pairing saved but skill setup failed."
+        skill = install_skill(cfg)
+        print("Skill ready." if pairing else f"Skill: {skill}")
     if args.install_service:
+        if pairing:
+            pairing.failure = "QQ pairing saved but service setup failed."
         service("install", cfg)
     if getattr(args, "send_test", False):
         asyncio.run(send_test(cfg))
+    if pairing:
+        print("QQ pairing saved. Verify /status and a normal DM once the bridge is running.")
     return 0
 
 
@@ -383,8 +433,13 @@ def dispatch(argv):
             p.add_argument("--send-test", action="store_true")
         else:
             p.add_argument("--app-id")
-            p.add_argument("--openid", help="Omit to authorize the first DM sender")
+            p.add_argument("--openid", help="Expected owner. Omit for first-DM binding in manual mode only")
             group = p.add_mutually_exclusive_group()
+            group.add_argument("--pair-qr", action="store_true", help="Pair QQ locally with the qq-qr extra")
+            group.add_argument(
+                "--pair-qr-weixin", action="store_true",
+                help="Send one official QQ bot code to this Bot's bound WeChat owner and verify by QQ DM",
+            )
             group.add_argument("--app-secret-env")
             group.add_argument("--app-secret-file", type=Path)
             group.add_argument("--prompt-secret", action="store_true")
