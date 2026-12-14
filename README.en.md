@@ -4,13 +4,21 @@
 
 > **Unofficial project.** No affiliation with or endorsement by Tencent, WeChat, QQ or Orca. The bridge runs on your computer and connects directly to the platforms without a third-party relay. Messages still reach the platforms and the models and tools you configure in Orca. For lawful personal use only. Assess platform terms, account risks and data exposure before use.
 
-## Paste this into the Orca Bot you want to connect
+## Paste one of these into the Orca Bot you want to connect
+
+**Connect personal WeChat (QR login):**
 
 > Please follow https://raw.githubusercontent.com/less55093-collab/orca-im-bridge/main/AGENT_SETUP.md to connect this Bot to my personal WeChat.
 
-Scan the code on your computer, confirm on your phone and send a DM. The Bot discovers its home workspace and installs the service and skill. No UUID copying, public inbound port or separate model key required. For QQ, replace “my personal WeChat” with “my QQ platform bot” and prepare your AppID and AppSecret.
+**Connect QQ official bot:**
 
-**First-DM binding grants Bot access to the first valid private sender.** Prefer `--openid`. Omit it only while the bot is private and you are the sole possible sender. Verify the binding before exposing the bot. Never paste AppSecret into chat.
+> Please follow https://raw.githubusercontent.com/less55093-collab/orca-im-bridge/main/AGENT_SETUP.md to connect this Bot to my QQ platform bot.
+
+The Bot automatically discovers its home workspace and installs the local service and skill — no UUID copying, public inbound port, or separate model key required:
+- **WeChat**: scan the QR code shown locally, confirm on your phone, and send a DM.
+- **QQ**: prepare your bot's AppID and AppSecret from the QQ Open Platform (`q.qq.com`). Never paste AppSecret into chat; provide it via local terminal prompt or a mode `0600` secret file when prompted.
+
+**First-DM binding grants Bot access to the first valid private sender.** Prefer `--openid`. Omit it only while the bot is private and you are the sole possible sender. Verify the binding before exposing the bot.
 
 ## Channels
 
