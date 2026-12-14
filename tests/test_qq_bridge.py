@@ -276,6 +276,8 @@ class BridgeTests(unittest.IsolatedAsyncioTestCase):
         self.assertRegex(prompt, r"^\[qq-turn:[a-f0-9]{12}\]")
         self.assertIn("严禁只输出 NO_REPLY", prompt)
         self.assertIn("[QQ_FILE:/文件绝对路径]", prompt)
+        self.assertIn("QQ 聊天不支持 Markdown 渲染", prompt)
+        self.assertIn("清爽纯文本", prompt)
         self.assertIn("question", prompt)
         self.assertTrue(
             any(params["itemId"].startswith("alias-") for params in self.native_calls("agentSession.item"))
@@ -662,6 +664,38 @@ class BridgeTests(unittest.IsolatedAsyncioTestCase):
         await self.bridge._check_watcher_peer(PEER, peer)
         self.assertEqual(self.texts(), ["new"])
 
+    async def test_qq_commands_are_plain_text_but_ipc_results_are_unchanged(self):
+        for command in ("/models", "/status", "/compact", "/clear bad", "/new"):
+            await self.send(command)
+            await self.idle()
+        self.assertEqual(len(self.texts()), 5)
+        self.assertIn("【切换模型】", self.texts()[0])
+        self.assertIn("/model 名称", self.texts()[0])
+        self.assertIn("/clear", self.texts()[3])
+        for text in self.texts():
+            self.assertNotIn("**", text)
+            self.assertNotIn("`", text)
+        result = await self.bridge._dispatch_ipc("clear", {"to": PEER, "instructions": "bad"})
+        self.assertIn("`/clear`", result["error"])
+
+    async def test_manual_and_automatic_dedup_use_rendered_text_in_both_directions(self):
+        result = await self.bridge._dispatch_ipc("send", {"to": PEER, "text": "### **标题**"})
+        self.assertEqual(result, {"ok": True, "message_ids": ["out"], "errors": []})
+        await self.bridge._deliver_assistant_reply(PEER, "标题")
+        await self.bridge._deliver_assistant_reply(PEER, "[报告](file:///outbox/report.pdf)")
+        await self.bridge._send_manual(PEER, "**报告**", [])
+        self.assertEqual(self.texts(), ["标题", "报告"])
+
+    async def test_file_tags_precede_formatting_and_manual_text_cannot_trigger_upload(self):
+        path = "/outbox/a **b** _c_.txt"
+        tag = f"[QQ_FILE:`{path}`]"
+        await self.bridge._send_manual(PEER, f"**示例** {tag}", [])
+        self.bridge.qq.send_file.assert_not_awaited()
+        await self.bridge._deliver_assistant_reply(PEER, f"**附件** {tag}\n`{tag}`\nNO_REPLY")
+        self.assertEqual(self.bridge.qq.send_file.await_args.args, (PEER, path))
+        self.assertEqual(self.bridge.qq.send_file.await_count, 1)
+        self.assertEqual(self.texts(), [f"示例 {tag}", "附件"])
+
     async def test_manual_and_automatic_text_file_dedup_bidirectional(self):
         file1, file2 = "/outbox/a.txt", "/outbox/b.txt"
         await self.bridge._send_manual(PEER, "one", [file1])
@@ -670,6 +704,47 @@ class BridgeTests(unittest.IsolatedAsyncioTestCase):
         await self.bridge._send_manual(PEER, "two", [file2])
         self.assertEqual(self.texts(), ["one", "two"])
         self.assertEqual(self.bridge.qq.send_file.await_count, 2)
+
+    async def test_whitespace_dedup_preserves_list_and_code_indentation(self):
+        for index, (raw, expected) in enumerate([
+            ("  你好  ", "你好"),
+            ("  - 项1\n  - 项2", "  - 项1\n  - 项2"),
+            ("\n  ```py\n    # **keep**  \n  ```\n", "    # **keep**  "),
+            ("  1. 第一项\n  2. 第二项", "  1. 第一项\n  2. 第二项"),
+        ]):
+            with self.subTest(raw=raw):
+                if index % 2:
+                    await self.bridge._deliver_assistant_reply(PEER, raw)
+                    await self.bridge._send_manual(PEER, raw, [])
+                else:
+                    await self.bridge._send_manual(PEER, raw, [])
+                    await self.bridge._deliver_assistant_reply(PEER, raw)
+                self.assertEqual(self.texts()[-1], expected)
+                self.assertEqual(len(self.texts()), index + 1)
+                key = self.bridge._delivery_key(PEER, "text", expected)
+                self.assertIn(key, self.bridge._recent_deliveries)
+
+    async def test_wrapped_file_tags_leave_no_empty_markup_or_extra_messages(self):
+        for index, mark in enumerate(("*", "**", "`", "``", "````")):
+            path = f"/outbox/file_{index} *a*.png"
+            raw = f"{mark}[QQ_FILE:{path}]{mark}"
+            self.assertEqual(self.bridge._segment_cost(raw, ("sid", str(index))), 1)
+            await self.bridge._deliver_assistant_reply(PEER, raw)
+            self.assertEqual(self.bridge.qq.send_file.await_args.args, (PEER, path))
+        self.assertEqual(self.texts(), [])
+        await self.bridge._deliver_assistant_reply(PEER, "**[QQ_FILE:/outbox/x]** 说明")
+        self.assertEqual(self.texts(), ["说明"])
+
+    async def test_underscore_and_strike_wrapped_files_do_not_send_text(self):
+        for index, mark in enumerate(("_", "__", "___", "~~")):
+            with self.subTest(mark=mark):
+                path = f"/outbox/report_{index}.pdf"
+                text = f"{mark}[QQ_FILE:{path}]{mark}"
+                self.assertEqual(self.bridge._prepare_reply(text), ("", [path]))
+                self.assertEqual(self.bridge._segment_cost(text, ("sid", str(index))), 1)
+                await self.bridge._deliver_assistant_reply(PEER, text)
+                self.assertEqual(self.bridge.qq.send_file.await_args.args, (PEER, path))
+        self.bridge.qq.send_text.assert_not_awaited()
 
     async def test_bad_file_and_wx_tags_do_not_drop_later_deliverables(self):
         self.bridge.qq.send_file.side_effect = [QQError("upload"), "good"]
@@ -1525,6 +1600,26 @@ class StreamingDeliveryTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.texts(), ["第一段", "第二段\n\n第三段\n\n结论"])
         self.assertEqual(sent, ["a1", "a2", "a3", "a4"])
         self.assertEqual(reply.seq, bridge.PASSIVE_LIMIT)  # The final answer used the reserved passive reply.
+
+    async def test_budget_and_segments_use_the_same_rendered_body_once(self):
+        peer = self.prime()
+        turn = self.turn()
+        text = "`**literal**` [短](file:///" + "x" * 4000 + ")"
+        self.assertEqual(self.bridge._segment_cost(text, ("logical", "s1")), 1)
+        self.assertEqual(self.bridge._segment_cost(text + " [QQ_FILE:/outbox/x]", ("logical", "s1")), 2)
+        sent = []
+        await self.bridge._deliver_running_segments(turn, peer, [say("s1", 3, text)], sent)
+        rows = [say("s2", 5, "### 结论"), say("s3", 7, "```py\n    # **literal**\n```")]
+        await self.bridge._deliver_final_segments(turn, peer, rows, sent)
+        self.assertEqual(sent, ["s1", "s2", "s3"])
+        self.assertEqual(self.texts(), ["**literal** 短", "结论\n\n    # **literal**"])
+
+    async def test_journal_indentation_survives_until_dedup(self):
+        peer = self.prime()
+        text = "  - first\n  - second"
+        await self.bridge._send_manual(PEER, text, [])
+        await self.bridge._deliver_final_segments(self.turn(), peer, [say("s1", 3, text + "\nNO_REPLY")], [])
+        self.assertEqual(self.texts(), [text])
 
     async def test_passive_budget_counts_chunks_files_and_closing_windows(self):
         self.passive(seq=1)

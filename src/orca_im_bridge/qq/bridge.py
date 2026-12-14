@@ -43,6 +43,7 @@ from ..orca import (
     native_call,
     run_process,
 )
+from .plain_text import plain_text
 from .qqbot import (
     PASSIVE_LIMIT,
     InboundQQMessage,
@@ -88,7 +89,9 @@ INTERRUPT_POLL_SECONDS = 0.35
 WATCHER_POLL_SECONDS = 4.0
 CONTEXT_COMMAND_TIMEOUT_SECONDS = 195.0
 ORCA_CONVERSATION_COMMAND = "agentSession.conversationCommand"
-QQ_FILE_TAG_RE = re.compile(r"\[QQ_FILE:([^\]\r\n]*)\]")
+QQ_FILE_TAG_RE = re.compile(
+    r"(?P<quote>(?<!`)`+|\*{1,3}|_{1,3}|~~|)\[QQ_FILE:(?P<path>[^\]\r\n]*)\](?P=quote)"
+)
 SLASH_COMMAND_RE = re.compile(r"^/[a-zA-Z][a-zA-Z0-9_-]*(?:\s|$)")
 TERMINAL_TURN_STATES = frozenset({"completed", "interrupted", "unverifiable"})
 QQ_TURN_RE = re.compile(r"^\[qq-turn:([0-9a-f]{12})\](?:\n|$)")
@@ -179,7 +182,8 @@ def _is_no_reply(text: str) -> bool:
 
 
 def _strip_no_reply_suffix(text: str) -> str:
-    return NO_REPLY_SUFFIX_RE.sub("", text or "").strip()
+    body = NO_REPLY_SUFFIX_RE.sub("", text or "")
+    return body if body.strip() else ""
 
 
 def _is_queued(page: Dict[str, Any], operation_id: str) -> bool:
@@ -279,10 +283,6 @@ class SessionStore:
                 "label": spec.label,
             }
         self.save()
-
-
-def _hash_text(text: str) -> str:
-    return hashlib.sha256((text or "").strip().encode("utf-8")).hexdigest()
 
 
 class OrcaQQBridge:
@@ -591,24 +591,29 @@ class OrcaQQBridge:
     def _format_models_help(self, current_sid: str, spec: ModelSpec) -> str:
         session = f"{current_sid[:8]}…" if current_sid else "尚未创建"
         lines = [
-            f"🤖 **{BOT_NAME} QQ专属会话 · 模型与指令**",
-            f"- **当前模型**：`{spec.key}` — {spec.label}",
-            f"- **Orca 会话**：{session}",
+            f"🤖 {BOT_NAME} QQ 专属会话",
+            f"当前模型：{spec.key} — {spec.label}",
+            f"Orca 会话：{session}",
             "",
-            "**常用切换指令**（发 `/model 名称` 或 `/m 名称`）：",
+            "【切换模型】",
+            "发送 /model 名称 或 /m 名称",
             *(
                 f"- {item.key} — {item.label} ({', '.join(item.aliases) or item.agent})"
                 for item in MODEL_PRESETS
             ),
-            "- 自定义：`agent:model[:effort]`",
+            "- 自定义：agent:model[:effort]",
             "",
-            "**会话管理**：",
-            "- `/compact [说明]`：压缩当前会话上下文，说明仅在当前代理支持时可用",
-            "- `/clear`：原地清空当前会话上下文，保留当前模型和 Orca 会话 ID，无参数",
-            "- `/new [模型名] [首句]`：新建空白会话，可指定模型并附首句提问",
-            "- `/status`：查看当前会话运行状态",
+            "【会话管理】",
+            "- /compact [说明]：压缩上下文，部分代理支持附带说明",
+            "- /clear：清空上下文，保留模型和 Orca 会话 ID，无需参数",
+            "- /new [模型名] [首句]：新建会话，可指定模型并附首句提问",
+            "- /status：查看当前会话运行状态",
         ]
         return "\n".join(lines)
+
+    async def _send_notice(self, peer_id: str, text: str, **kwargs) -> None:
+        # Context command results also serve the CLI. Format only the QQ copy.
+        await self.qq.send_text(peer_id, plain_text(text), **kwargs)
 
     async def _try_handle_slash_command(self, event: InboundQQMessage) -> bool:
         raw = (event.text or "").strip()
@@ -621,13 +626,13 @@ class OrcaQQBridge:
         if cmd in {"/compact", "/clear"}:
             instructions = raw[len(parts[0]) :].strip()
             result = await self._run_context_command(peer_id, cmd[1:], instructions)
-            await self.qq.send_text(peer_id, result.get("message") or result["error"])
+            await self._send_notice(peer_id, result.get("message") or result["error"])
             return True
 
         if cmd in {"/help", "/start"} or cmd in {"/model", "/models", "/m"} and len(parts) == 1:
             spec = self.store.get_active_spec(peer_id)
             sid = self.store.peer(peer_id)["sessions"].get(spec.key, "")
-            await self.qq.send_text(peer_id, self._format_models_help(sid, spec))
+            await self._send_notice(peer_id, self._format_models_help(sid, spec))
             return True
 
         if cmd == "/status":
@@ -638,14 +643,14 @@ class OrcaQQBridge:
                 f"- 模型：{status['active_model']} ({status['model_label']})\n"
                 f"- Orca 会话：{status['session_id'] or '尚未创建'}"
             )
-            await self.qq.send_text(peer_id, msg)
+            await self._send_notice(peer_id, msg)
             return True
 
         if cmd in {"/model", "/models", "/m", "/new", "/reset"}:
             force_new = cmd in {"/new", "/reset"}
             spec = resolve_model_spec(parts[1]) if len(parts) > 1 else self.store.get_active_spec(peer_id)
             if spec is None:
-                await self.qq.send_text(peer_id, "⚠️ 未识别的模型，请发送 /model 查看可用列表。")
+                await self._send_notice(peer_id, "⚠️ 未识别的模型，请发送 /model 查看可用列表。")
                 return True
             if (
                 not force_new
@@ -655,13 +660,13 @@ class OrcaQQBridge:
                 if len(parts) >= 3 and parts[2].strip():
                     await self._enqueue_turn(dataclasses.replace(event, text=parts[2].strip()))
                 else:
-                    await self.qq.send_text(peer_id, f"{BOT_NAME} 已在使用 {spec.label} ({spec.key})")
+                    await self._send_notice(peer_id, f"{BOT_NAME} 已在使用 {spec.label} ({spec.key})")
                 return True
             sid, _, created = await self._switch_model(peer_id, spec, force_new=force_new)
             if len(parts) >= 3 and parts[2].strip():
                 await self._enqueue_turn(dataclasses.replace(event, text=parts[2].strip()), interrupt=False)
             verb = f"{BOT_NAME} 新建会话" if force_new else "已切换模型"
-            await self.qq.send_text(
+            await self._send_notice(
                 peer_id,
                 f"✅ {verb}：{spec.label} ({spec.key})\n"
                 f"- 会话：{sid[:8]}…（{'新建' if created else '复用'}）",
@@ -859,7 +864,7 @@ class OrcaQQBridge:
             logger.warning("QQ command failed for %s (%s)", safe_id(event.chat_id), type(error).__name__)
             if not isinstance(error, QQError):
                 with contextlib.suppress(QQError):
-                    await self.qq.send_text(event.chat_id, "⚠️ QQ 指令执行失败，请在 Orca 核对会话。")
+                    await self._send_notice(event.chat_id, "⚠️ QQ 指令执行失败，请在 Orca 核对会话。")
             return
         is_slash_command = SLASH_COMMAND_RE.match((event.text or "").lstrip()) is not None
         await self._enqueue_turn(event, interrupt=not is_slash_command)
@@ -922,6 +927,8 @@ class OrcaQQBridge:
             "1. 本条消息由主人从个人QQ发出，桥接服务正在等待本轮完成并将你的【最终回复正文】直接发回主人QQ。",
             "2. 请直接在你的最终回复里写出给主人的完整答复（不要执行 orchestration reply，严禁只输出 NO_REPLY）。",
             "3. 发送此次明确要交付的附件时，直接在最终回复里写 [QQ_FILE:/文件绝对路径]。",
+            "4. QQ 聊天不支持 Markdown 渲染。请直接用清爽纯文本，用【标题】、换行、序号或短横线分段。"
+            "不要使用 **加粗**、### 标题、反引号、Markdown 表格、代码块围栏或 [名称](file:///...) 链接。",
         ]
         if handoff_context:
             header_lines.extend(
@@ -936,13 +943,13 @@ class OrcaQQBridge:
         if texts:
             body_parts.append("\n\n".join(texts))
         if media_items:
-            media_desc = "\n".join(f"- 本地已下载附件 ({mt}): `{mp}`" for mp, mt in media_items)
+            media_desc = "\n".join(f"- 本地已下载附件 ({mt}): {mp}" for mp, mt in media_items)
             body_parts.append(f"【随消息发来的QQ媒体文件】：\n{media_desc}")
         return "\n".join(header_lines) + "\n" + "\n\n".join(body_parts)
 
     @staticmethod
     def _delivery_key(peer_id: str, kind: str, value: str) -> Tuple[str, str, str]:
-        return (peer_id, kind, _hash_text(value))
+        return (peer_id, kind, hashlib.sha256(value.encode("utf-8")).hexdigest())
 
     def _remember_delivery(self, key: Tuple[str, str, str], source: str) -> None:
         now = time.monotonic()
@@ -962,6 +969,18 @@ class OrcaQQBridge:
             return path[1:-1].strip()
         return path
 
+    def _prepare_reply(self, text: str) -> tuple[str, list[str]]:
+        """Extract control tags before formatting. Use the same body for quota and delivery."""
+        text = _strip_no_reply_suffix(text)
+        paths = {}
+
+        def extract(match: re.Match) -> str:
+            paths[self._file_tag_path(match["path"])] = None
+            return ""
+
+        body = QQ_FILE_TAG_RE.sub(extract, text)
+        return plain_text(body), list(paths)
+
     async def _deliver_assistant_reply(
         self,
         peer_id: str,
@@ -976,13 +995,9 @@ class OrcaQQBridge:
         current; the caller must not record it as delivered. QQ send errors
         propagate so the caller can retry without losing the segment.
         """
-        cleaned = (raw_reply or "").strip()
-        if not cleaned or _is_no_reply(cleaned):
+        if not raw_reply or not raw_reply.strip() or _is_no_reply(raw_reply):
             return True
-        # A trailing NO_REPLY line never swallows the text or attachments before it.
-        cleaned = _strip_no_reply_suffix(cleaned)
-        files = dict.fromkeys(self._file_tag_path(path) for path in QQ_FILE_TAG_RE.findall(cleaned))
-        cleaned = "\n".join(line.rstrip() for line in QQ_FILE_TAG_RE.sub("", cleaned).splitlines()).strip()
+        cleaned, files = self._prepare_reply(raw_reply)
         if item_key is not None:
             already_sent = self._attachment_delivery.setdefault(item_key, set())
             if len(self._attachment_delivery) > ATTACHMENT_CACHE_LIMIT:
@@ -1195,7 +1210,7 @@ class OrcaQQBridge:
             logger.warning("QQ turn failed for %s (%s)", safe_id(peer_id), type(exc).__name__)
             if not turn.superseded and not self._stopping and not isinstance(exc, QQError):
                 with contextlib.suppress(QQError):
-                    await self.qq.send_text(
+                    await self._send_notice(
                         peer_id,
                         "⚠️ 本轮处理失败，请在 Orca 查看会话。",
                         should_send=lambda: not self._stopping and not turn.superseded,
@@ -1358,7 +1373,15 @@ class OrcaQQBridge:
                 # Never record a clipped item as delivered; the caller retries.
                 raise RuntimeError("Orca did not return the full assistant item")
             item = full
-        return _journal_text(item, "assistant")
+        # The shared journal reader strips indentation. Let the QQ renderer
+        # normalize the raw blocks exactly as it does for manual sends.
+        if not _is_assistant_item(item):
+            return ""
+        return "\n".join(
+            block["text"]
+            for block in item["body"].get("blocks") or []
+            if block.get("type") == "text" and block.get("text")
+        )
 
     def _mark_handled(
         self,
@@ -1572,11 +1595,9 @@ class OrcaQQBridge:
 
     def _segment_cost(self, text: str, item_key: Tuple[str, str]) -> int:
         """QQ messages one segment would use: text chunks plus unsent files."""
-        cleaned = _strip_no_reply_suffix(text)
+        body, files = self._prepare_reply(text)
         sent = self._attachment_delivery.get(item_key) or set()
-        files = {self._file_tag_path(path) for path in QQ_FILE_TAG_RE.findall(cleaned)} - sent
-        body = QQ_FILE_TAG_RE.sub("", cleaned).strip()
-        return len(list(chunk_text(body))) + len(files)
+        return len(list(chunk_text(body))) + len(set(files) - sent)
 
     async def _deliver_running_segments(
         self,
@@ -2202,6 +2223,8 @@ class OrcaQQBridge:
         return {"ok": False, "error": "Unknown QQ bridge action"}
 
     async def _send_manual(self, peer_id: str, text: str, files: list[str]) -> dict:
+        # Manual attachments come exclusively from --file, never from message text.
+        text = plain_text(text)
         ids = []
         errors = []
         delivery_lock = self._delivery_locks.setdefault(peer_id, asyncio.Lock())
