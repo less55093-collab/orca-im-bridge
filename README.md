@@ -16,9 +16,9 @@
 
 Bot 会自动探测自己的主工作区，安装本地服务和 Skill，无需手抄 UUID、开放公网端口或另配模型密钥：
 - **微信**：电脑弹二维码后手机扫码确认，再从微信发一句话即可开始对话。
-- **QQ**：提前在 QQ 开放平台（`q.qq.com`）准备好机器人的 AppID 和 AppSecret（切勿直接把 AppSecret 粘贴进聊天，按提示在本机终端或 `0600` 密钥文件中提供）。
+- **QQ**：首次接入可用手机 QQ 扫描本机窗口并确认。已有开放平台机器人的用户也可手动配置。切勿把 AppSecret 粘贴进聊天。
 
-**QQ 首聊有风险。** 推荐指定 `--openid`。省略时，第一个有效私聊发送者将获得 Bot 访问权。只在机器人尚未公开且仅你能发消息时使用，绑定后核对身份。
+**QQ 扫码只绑定扫码者。** 手动新建配置时请指定 `--openid`，否则第一个有效私聊发送者将获得 Bot 访问权。
 
 ## 两条通道有什么区别
 
@@ -71,7 +71,33 @@ orca-im.cmd setup weixin --open-qr --install-service --install-skill --send-test
 
 微信也可用 `--qr-out /私有目录/login.png` 自选位置；默认写在数据目录 `state/login-qr.png`。二维码与链接只应在本地展示，确认后可删除 PNG。
 
-QQ 需要在开放平台启用单聊事件和相应权限。将下面占位符换成自己的值，在本机终端输入密钥。
+### QQ 首次扫码
+
+仅接入 QQ 时，执行上方对应平台的安装和探测步骤，跳过 `setup weixin`。使用带 Tk 的 Python 和本机图形桌面，停止录屏和屏幕共享。准备好手机后，在仓库根目录运行对应命令。
+
+```powershell
+# Windows PowerShell
+& .\.venv\Scripts\python.exe -I -m pip install -e '.[qq-qr]'
+& .\.venv\Scripts\python.exe -I -B -m orca_im_bridge setup qq --pair-qr --install-service --install-skill
+```
+
+```sh
+# macOS
+.venv/bin/python -m pip install -e '.[qq-qr]'
+./bin/orca-im setup qq --pair-qr --install-service --install-skill
+```
+
+用本人手机 QQ 扫描本机窗口并在手机确认，再亲自点击电脑上的授权确认按钮。本机窗口模式只在内存中生成二维码。桥接使用[腾讯官方 SDK](https://github.com/tencent-connect/qqbot-agent-sdk) 的 `start_onboard`，校验返回的 OpenID 和机器人凭据。可选的 `--app-id` 和 `--openid` 只用于比对。取消、超过五分钟、身份缺失或校验失败时不会保存新绑定。已有配置会保留，扫码不接受手动密钥，也不使用环境变量中的 QQ 凭据。
+
+**可选的本人微信私聊投递**仅适用于同一 Bot 已绑定本人微信且私聊在线的情况。聊天记录可能保留图片，请勿转发。确认接受风险后，可将上面的 `--pair-qr` 换成 `--pair-qr-weixin`，只运行一次。它使用两个通道的默认数据目录，不允许指定收件人。微信服务读取私有临时附件，投递返回、失败或取消后由配对进程清理。配对进程异常被杀时可能残留文件。
+
+用本人 QQ 扫码授权后，原微信私聊会另收到确认指令。仅在刚亲自授权的情况下，将最后一行原样私聊发给该 QQ 机器人，切勿发回微信。程序只接受扫码者的确认，五分钟内完成。未经确认不会开放 Bot 访问。此选项不能用于微信或任何个人账号登录码。详见[接入手册](AGENT_SETUP.md)。
+
+确认 QQ 单聊事件与权限已启用，私聊发送 `/status` 和一句普通消息，分别核对手机收到的回复。仅前台测试时省略两个安装参数，成功后运行 `orca-im qq run`。
+
+### QQ 手动配置
+
+在开放平台启用单聊事件和相应权限。将下面占位符换成自己的值，在本机终端输入密钥。
 
 ```sh
 orca-im setup qq --app-id 'APP_ID' --prompt-secret --openid 'OWNER_OPENID' --install-service --install-skill

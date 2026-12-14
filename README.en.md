@@ -16,9 +16,9 @@
 
 The Bot automatically discovers its home workspace and installs the local service and skill — no UUID copying, public inbound port, or separate model key required:
 - **WeChat**: scan the QR code shown locally, confirm on your phone, and send a DM.
-- **QQ**: prepare your bot's AppID and AppSecret from the QQ Open Platform (`q.qq.com`). Never paste AppSecret into chat; provide it via local terminal prompt or a mode `0600` secret file when prompted.
+- **QQ** supports local QR pairing for a new setup or manual credentials for an existing platform bot. Never paste AppSecret into chat.
 
-**First-DM binding grants Bot access to the first valid private sender.** Prefer `--openid`. Omit it only while the bot is private and you are the sole possible sender. Verify the binding before exposing the bot.
+**QR pairing binds only the scanner.** Supply `--openid` for a new manual setup. Omitting it in manual mode grants Bot access to the first valid private sender.
 
 ## Channels
 
@@ -71,7 +71,33 @@ The preview opens locally. The agent must keep the process alive for at least te
 
 Use `--qr-out /private/directory/login.png` to override `state/login-qr.png` in the data directory. Keep both the QR and URL local and remove the PNG after confirmation.
 
-For QQ, enable private message events and permissions on the developer platform. Replace the placeholders and type your secret at the local terminal prompt.
+### First-time QQ pairing
+
+For QQ alone, follow the installation and discovery steps above and skip `setup weixin`. Use Python with Tk on a private local desktop. Stop screen recording and sharing. When your phone is ready, run the commands for your platform from the checkout.
+
+```powershell
+# Windows PowerShell
+& .\.venv\Scripts\python.exe -I -m pip install -e '.[qq-qr]'
+& .\.venv\Scripts\python.exe -I -B -m orca_im_bridge setup qq --pair-qr --install-service --install-skill
+```
+
+```sh
+# macOS
+.venv/bin/python -m pip install -e '.[qq-qr]'
+./bin/orca-im setup qq --pair-qr --install-service --install-skill
+```
+
+Scan the local window's in-memory code with your own QQ, authorize on your phone and personally confirm in the desktop window. The bridge uses `start_onboard` from [Tencent's SDK](https://github.com/tencent-connect/qqbot-agent-sdk), validates the returned OpenID and checks the bot credentials. Optional `--app-id` and `--openid` only check for a match. Cancellation, a five-minute timeout, missing identity or failed validation leaves no new binding. Pairing preserves existing configurations, rejects manual secret options and ignores QQ credential environment variables.
+
+**Optional delivery to your bound WeChat DM** requires the same Bot's active, owner-only WeChat bridge. Chat history may retain the image. Never forward it. If you accept that risk, replace `--pair-qr` above with `--pair-qr-weixin` for one run. This requires the default channel directories and accepts no recipient. The pairing process removes the private temporary attachment after delivery, error or cancellation. Forced termination can leave a file behind.
+
+After personally authorizing in QQ, look for a separate instruction in that same WeChat DM. Send its last line exactly to the QQ bot by private message. Never reply with it in WeChat. Only the scanner can confirm. Finish within five minutes. No Bot access is granted without confirmation. This option never delivers WeChat or personal login codes. See the [setup guide](AGENT_SETUP.md).
+
+Enable private message events and permissions. Check that both `/status` and an ordinary DM receive replies on your phone. For foreground testing, omit both install flags and run `orca-im qq run` after pairing.
+
+### Manual QQ setup
+
+Enable private message events and permissions on the developer platform. Replace the placeholders and type your secret at the local terminal prompt.
 
 ```sh
 orca-im setup qq --app-id 'APP_ID' --prompt-secret --openid 'OWNER_OPENID' --install-service --install-skill

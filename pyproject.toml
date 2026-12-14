@@ -36,6 +36,7 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
+qq-qr = ["qqbot-agent-sdk==1.2.2"]
 dev = [
   "pytest>=8.0",
 ]
