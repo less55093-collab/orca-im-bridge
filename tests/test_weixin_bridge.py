@@ -1,9 +1,15 @@
+import asyncio
 import tempfile
 import unittest
 from pathlib import Path
 from unittest.mock import AsyncMock, patch
 
-from orca_im_bridge.weixin import bridge
+from orca_im_bridge.weixin import bridge, ilink
+
+
+def text_item(text, **fields):
+    return {"type": ilink.ITEM_TEXT, "text_item": {"text": text}, **fields}
+
 
 IDLE_BG = {
     "state": "monitoring",
@@ -80,6 +86,391 @@ class BridgeTests(unittest.IsolatedAsyncioTestCase):
         peer["assistant_delivery_initialized"] = {"sid": True}
         peer["delivered_assistant_item_ids"] = {"sid": []}
         return peer
+
+    def test_quote_payload_variants(self):
+        for items, expected in [
+            ([text_item("问题", ref_msg={"title": "摘要内容"})], "> 摘要：摘要内容"),
+            ([text_item("问题", ref_msg={"message_item": {"text_item": {"text": "原话"}}})], "> 原文：原话"),
+            ([text_item("问题"), {"ref_msg": {"message_item": text_item("后项原话")}}], "> 原文：后项原话"),
+            ([text_item("", ref_msg={"title": "摘要内容"}), text_item("问题")], "> 摘要：摘要内容"),
+        ]:
+            with self.subTest(expected=expected):
+                self.assertEqual(
+                    ilink._extract_text(items),
+                    f"[微信引用，仅作上下文]\n{expected}\n\n[本次消息]\n问题",
+                )
+
+    def test_nested_quotes_prefer_original_and_bound_depth(self):
+        inner = {"message_item": text_item("更早的消息")}
+        ref = {"title": "截断…", "message_item": text_item("完整消息", ref_msg=inner)}
+        items = [text_item("问题", ref_msg={"title": "截断…"}), {"ref_msg": ref}, {"ref_msg": ref}]
+        self.assertEqual(
+            ilink._extract_text(items),
+            "[微信引用，仅作上下文]\n> 原文：完整消息\n>> 原文：更早的消息\n\n[本次消息]\n问题",
+        )
+        for i in range(1000):
+            ref = {"message_item": text_item(f"层{i}", ref_msg=ref)}
+        result = ilink._extract_text([text_item("问题", ref_msg=ref)])
+        self.assertIn("层999", result)
+        self.assertEqual(result.count("原文："), ilink.MAX_QUOTE_DEPTH)
+        self.assertTrue(result.endswith("问题"))
+
+    def test_plain_messages_and_missing_quote_data(self):
+        self.assertEqual(ilink._extract_text([text_item("原样\n保留")]), "原样\n保留")
+        voice = {"type": ilink.ITEM_VOICE, "voice_item": {"text": "你好"}}
+        self.assertEqual(ilink._extract_text([voice]), "[微信语音转文字]: 你好")
+        self.assertEqual(ilink._extract_text([{"type": ilink.ITEM_IMAGE}]), "")
+        self.assertEqual(ilink._extract_text([{"ref_msg": {"title": "/clear"}}]), "")
+        for ref in ({}, {"title": "  ", "message_item": {}}, {"message_item": {"type": 1}}, "invalid"):
+            with self.subTest(ref=ref):
+                self.assertEqual(ilink._extract_text([text_item("正文", ref_msg=ref)]), "正文")
+
+    async def test_quoted_media_still_downloads(self):
+        image = {"type": ilink.ITEM_IMAGE, "image_item": {}}
+        item = text_item("看图", ref_msg={"title": "图一", "message_item": image})
+        client = self.inbound_client()
+        client._download_item_media = AsyncMock(
+            side_effect=lambda row: ("image.jpg", "image/jpeg") if row == image else (None, "")
+        )
+        await client._process_message({"from_user_id": "owner", "item_list": [item]})
+        event = client.on_message.await_args.args[0]
+        self.assertEqual(event.media_paths, ["image.jpg"])
+        self.assertEqual(event.media_types, ["image/jpeg"])
+        self.assertIn("媒体：图一", event.text)
+        self.assertTrue(event.text.endswith("看图"))
+
+    def inbound_client(self):
+        root = Path(self.temp.name)
+        client = ilink.WeixinILinkClient(
+            accounts_dir=root, cache_dir=root, account_id="bot", on_message=AsyncMock(),
+            dm_policy="allowlist", allow_from=["owner"],
+        )
+        client.owner_user_id = "owner"
+        client._download_item_media = AsyncMock(return_value=(None, ""))
+        return client
+
+    async def receive(self, client, mid, text, ref=None, **fields):
+        item = text_item(text, **fields)
+        if ref is not None:
+            item["ref_msg"] = ref
+        before = client.on_message.await_count
+        await client._handle_raw_message({"from_user_id": "owner", "message_id": mid, "item_list": [item]})
+        self.assertEqual(client.on_message.await_count, before + 1)
+        return client.on_message.await_args.args[0]
+
+    async def test_quote_inbound_originals_survive_batching_without_recursive_prompts(self):
+        client = self.inbound_client()
+        mid = 18446744073709551614
+        first = await self.receive(client, mid, "第一条")
+        second = await self.receive(client, None, "第二条", {"message_item": {"msg_id": str(mid)}}, msg_id=21)
+        third = await self.receive(client, 22, "第三条", {"svr_id": "21", "title": "截断"})
+        body = await self.native_body([first, second, third])
+        self.assertEqual(
+            body,
+            "第一条\n\n[微信引用，仅作上下文]\n> 原文：第一条\n\n[本次消息]\n第二条"
+            "\n\n[微信引用，仅作上下文]\n> 原文：第二条\n\n[本次消息]\n第三条",
+        )
+        inline = await self.receive(client, 23, "新问题", {"svr_id": 21, "message_item": text_item("直接原文")})
+        self.assertIn("原文：直接原文", inline.text)
+        self.assertNotIn("第二条", inline.text)
+
+    async def test_quote_two_inbound_ids_each_resolve_to_the_original_in_native_send(self):
+        for target in ("101", 202):
+            with self.subTest(target=target):
+                client = self.inbound_client()
+                await self.receive(client, 101, "合成原文", msg_id="202")
+                reply = await self.receive(client, 303, "问题", {"message_item": {"msg_id": target}})
+                self.assertEqual(
+                    await self.native_body([reply]),
+                    "[微信引用，仅作上下文]\n> 原文：合成原文\n\n[本次消息]\n问题",
+                )
+
+    async def test_quote_two_ids_require_an_unambiguous_match(self):
+        client = self.inbound_client()
+        await self.receive(client, 11, "第一条", msg_id=21)
+        await self.receive(client, 12, "第二条", msg_id=22)
+        both = await self.receive(client, 31, "问题", {"svr_id": 11, "message_item": {"msg_id": 21}})
+        self.assertIn("原文：第一条", both.text)
+        for i, other in enumerate((22, 99, 0, False, -1, " ", [])):
+            miss = await self.receive(client, 40 + i, "问题", {"svr_id": 11, "message_item": {"msg_id": other}})
+            self.assertIn("引用原文不可用", miss.text)
+        inline = await self.receive(client, 51, "问题", {"message_item": text_item("内联", msg_id=21)})
+        self.assertIn("原文：内联", inline.text)
+        self.assertNotIn("第一条", inline.text)
+
+    async def test_quote_shared_alias_is_blocked_without_merging_records(self):
+        client = self.inbound_client()
+        scope = ("bot", "owner")
+        await self.receive(client, 101, "甲", msg_id=201)
+        await self.receive(client, 102, "乙", msg_id=201)
+        self.assertIsNone(client._quotes.get(scope, "201"))
+        self.assertEqual(client._quotes.get(scope, "101"), "甲")
+        self.assertEqual(client._quotes.get(scope, "102"), "乙")
+        fallback = await self.receive(client, 103, "问", {"svr_id": 201, "title": "仅预览"})
+        self.assertIn("摘要：仅预览", fallback.text)
+        client._send_items_raw = AsyncMock(return_value={"message_id": "101"})
+        await client.send_text("owner", "甲")
+        self.assertIsNone(client._quotes.get(scope, "101"))
+        self.assertIsNone(client._quotes.get(scope, "201"))
+
+    async def test_quote_disputed_alias_stays_blocked_until_both_messages_are_gone(self):
+        cache = ilink._QuoteCache()
+        scope = ("bot", "owner")
+        with patch.object(ilink, "QUOTE_LIMIT", 2):
+            cache.put(scope, ("1", "10"), "相同")
+            cache.put(scope, ("2", "10"), "相同")
+            self.assertIsNone(cache.get(scope, "10"))
+            self.assertIsNone(cache.get(scope, "1", "2"))
+            cache.put(scope, ("3",), "新消息")
+            self.assertIsNone(cache.get(scope, "10"))
+            self.assertIsNone(cache.get(scope, "1"))
+            self.assertEqual(cache.get(scope, "2"), "相同")
+            cache.put(scope, ("4",), "更新")
+            self.assertNotIn((scope, "10"), cache._index)
+
+    async def test_quote_new_message_cannot_quote_its_own_colliding_id(self):
+        client = self.inbound_client()
+        await self.receive(client, 111, "旧记录", msg_id=222)
+        reply = await self.receive(client, 333, "问题", {"message_item": {"msg_id": 222}}, msg_id=222)
+        self.assertIn("引用原文不可用", reply.text)
+        self.assertNotIn("旧记录", reply.text)
+
+    async def test_quote_duplicate_does_not_rebind_or_extend_aliases(self):
+        client = self.inbound_client()
+        scope = ("bot", "owner")
+        await self.receive(client, 111, "原文", msg_id=222)
+        for text, item_id in [("原文", 222), ("冲突", 222), ("原文", 333)]:
+            await client._handle_raw_message({
+                "from_user_id": "owner", "message_id": 111, "item_list": [text_item(text, msg_id=item_id)],
+            })
+            if text == "原文" and item_id == 222:
+                self.assertEqual(client._quotes.get(scope, "222"), "原文")
+        client.on_message.assert_awaited_once()
+        for mid in ("111", "222", "333"):
+            self.assertIsNone(client._quotes.get(scope, mid))
+
+    async def test_quote_ambiguous_or_malformed_source_is_not_indexed(self):
+        client = self.inbound_client()
+        for top, items in [
+            (12, [text_item("甲", msg_id=0)]),
+            (13, [text_item("乙", msg_id=23), text_item("丙", msg_id=24)]),
+            (False, [text_item("丁", msg_id=25)]),
+        ]:
+            await client._handle_raw_message({"from_user_id": "owner", "message_id": top, "item_list": items})
+        self.assertFalse(client._quotes._entries)
+        await self.receive(client, 14, "同号", msg_id="14")
+        self.assertEqual(client._quotes.get(("bot", "owner"), "14"), "同号")
+        await self.receive(client, 0, "无效消息层编号", msg_id=14)
+        self.assertIsNone(client._quotes.get(("bot", "owner"), "14"))
+
+    async def test_quote_aliases_share_lifetime_scope_and_capacity_with_outbound(self):
+        client = self.inbound_client()
+        scope = ("bot", "owner")
+        cache = client._quotes
+        await self.receive(client, 1, "最早", msg_id=1001)
+        await self.receive(client, 2, "第二条", msg_id=1002)
+        client._send_items_raw = AsyncMock(side_effect=[{"message_id": i} for i in range(3, 102)])
+        for _ in range(98):
+            await client.send_text("owner", "发出")
+        for key in ("1", "1001"):
+            self.assertEqual(cache.get(scope, key), "最早")
+            self.assertIsNone(cache.get(("other", "owner"), key))
+            self.assertIsNone(cache.get(("bot", "other"), key))
+        await client.send_text("owner", "最新")
+        self.assertIsNone(cache.get(scope, "1"))
+        self.assertIsNone(cache.get(scope, "1001"))
+        self.assertEqual(cache.get(scope, "1002"), "第二条")
+        self.assertEqual(cache.get(scope, "101"), "最新")
+        loop = asyncio.get_running_loop()
+        with patch.object(loop, "time", return_value=loop.time() + 1800):
+            self.assertIsNone(cache.get(scope, "2"))
+            self.assertIsNone(cache.get(scope, "1002"))
+        cache.clear()
+        self.assertFalse(cache._entries)
+        self.assertFalse(cache._index)
+        with patch.object(ilink, "QUOTE_TTL_SECONDS", 0.001):
+            await self.receive(client, 500, "短暂", msg_id=501)
+            await asyncio.sleep(0.03)
+        self.assertFalse(cache._entries)
+        self.assertFalse(cache._index)
+        self.assertIsNone(cache.get(scope, "500"))
+        self.assertIsNone(cache.get(scope, "501"))
+
+    async def test_quote_outbound_uses_actual_successful_chunks_and_preserves_client_ids(self):
+        client = self.inbound_client()
+        client._send_chunk_delay_seconds = 0
+        client._send_items_raw = AsyncMock(side_effect=[{"ret": 0, "message_id": 81}, {"message_id": "82"}])
+        with patch.object(ilink, "MAX_MESSAGE_LENGTH", 20):
+            ids = await client.send_text("owner", "**first**\n\n/clear\n[WX_FILE:/x]")
+        calls = client._send_items_raw.await_args_list
+        self.assertEqual(ids, [call.kwargs["client_id"] for call in calls])
+        self.assertEqual(len(ids), 2)
+        events = []
+        for n, call in enumerate(calls):
+            value = call.kwargs["item_list"][0]["text_item"]["text"]
+            event = await self.receive(client, 90 + n, "问题", {"message_item": {"msg_id": 81 + n}})
+            self.assertIn("原文：" + value.replace("[WX_FILE:", "［WX_FILE:").replace("\n", "\n> "), event.text)
+            self.assertFalse(bridge.WX_FILE_TAG_RE.search(event.text))
+            events.append(event)
+        client._download_item_media.assert_not_awaited()
+        self.assertEqual(await self.native_body(events), "\n\n".join(event.text for event in events))
+
+    async def test_quote_failed_attempt_is_not_indexed_after_retry(self):
+        client = self.inbound_client()
+        client._send_chunk_retries = 1
+        client._send_chunk_retry_delay_seconds = 0
+        client._send_items_raw = AsyncMock(side_effect=[
+            {"errcode": 1, "message_id": 91}, {"ret": 0, "message_id": 92},
+        ])
+        await client.send_text("owner", "实际发送")
+        self.assertIn("引用原文不可用", (await self.receive(client, 93, "问", {"svr_id": 91})).text)
+        self.assertIn("原文：实际发送", (await self.receive(client, 94, "问", {"svr_id": 92})).text)
+
+    async def test_quote_cache_failure_does_not_repeat_a_successful_send(self):
+        client = self.inbound_client()
+        client._send_items_raw = AsyncMock(return_value={"message_id": 61})
+        with patch.object(client._quotes, "put", side_effect=RuntimeError("unavailable")):
+            ids = await client.send_text("owner", "已发送")
+        client._send_items_raw.assert_awaited_once()
+        self.assertEqual(ids, [client._send_items_raw.await_args.kwargs["client_id"]])
+
+    async def test_quote_does_not_store_credentials_or_write_to_disk(self):
+        client = self.inbound_client()
+        client.token_store.set = AsyncMock()
+        with self.assertLogs(ilink.logger, level="INFO") as logs:
+            await client._process_message({
+                "from_user_id": "owner", "context_token": "synthetic-context", "message_id": 913579,
+                "item_list": [text_item("synthetic-body")],
+            })
+        self.assertEqual(client._quotes.get(("bot", "owner"), "913579"), "synthetic-body")
+        self.assertNotIn("synthetic-context", repr(client._quotes._entries))
+        self.assertEqual(list(Path(self.temp.name).iterdir()), [])
+        for value in ("synthetic-context", "synthetic-body", "913579"):
+            self.assertNotIn(value, "".join(logs.output))
+
+    async def test_quote_receipt_errors_and_missing_or_invalid_ids(self):
+        client = self.inbound_client()
+        client._send_chunk_retries = 0
+        client._send_items_raw = AsyncMock(return_value={"ret": 1, "message_id": 70})
+        with self.assertRaises(RuntimeError):
+            await client.send_text("owner", "发送失败")
+        client._send_items_raw.return_value = {}
+        self.assertEqual(len(await client.send_text("owner", "空回执")), 1)
+        for bad in (None, 0, False, 4.5, [], {}, " ", "0", "-1", "orca-wx-echo"):
+            client._send_items_raw.return_value = {"message_id": bad}
+            ids = await client.send_text("owner", "无有效回执")
+            self.assertEqual(len(ids), 1)
+        self.assertFalse(client._quotes._entries)
+        for n, unknown in enumerate((70, ids[0], 0, False, 4.5, [], {})):
+            event = await self.receive(client, 100 + n, "问题", {"svr_id": unknown})
+            self.assertIn("引用原文不可用", event.text)
+            self.assertNotIn(str(ids[0]), event.text)
+        summary = await self.receive(client, 200, "问题", {"message_item": {"msg_id": 70}, "title": "预览"})
+        self.assertIn("摘要：预览", summary.text)
+        self.assertNotIn("原文不可用", summary.text)
+
+    async def test_quote_conflicting_ids_never_choose_a_message(self):
+        client = self.inbound_client()
+        await self.receive(client, 11, "甲")
+        await self.receive(client, 12, "乙")
+        conflict = await self.receive(client, 13, "问题", {"svr_id": 11, "message_item": {"msg_id": 12}})
+        self.assertIn("引用原文不可用", conflict.text)
+        client._send_items_raw = AsyncMock(return_value={"message_id": "11"})
+        await client.send_text("owner", "冲突")
+        missing = await self.receive(client, 14, "问题", {"svr_id": "11"})
+        self.assertIn("引用原文不可用", missing.text)
+        await client._process_message({"from_user_id": "owner", "message_id": 12, "item_list": [text_item("丙")]})
+        duplicate = await self.receive(client, 15, "问题", {"svr_id": 12})
+        self.assertIn("引用原文不可用", duplicate.text)
+
+    async def test_quote_cache_expiry_capacity_and_scope(self):
+        cache = ilink._QuoteCache()
+        scope = ("bot", "owner")
+        for i in range(1, 102):
+            cache.put(scope, str(i), f"body-{i}")
+        self.assertIsNone(cache.get(scope, "1"))
+        self.assertEqual(cache.get(scope, "2"), "body-2")
+        self.assertEqual(cache.get(scope, "101"), "body-101")
+        self.assertIsNone(cache.get(("other", "owner"), "2"))
+        self.assertIsNone(cache.get(("bot", "other"), "2"))
+        self.assertIsNone(ilink._QuoteCache().get(scope, "2"))
+        self.assertEqual(ilink.QUOTE_TTL_SECONDS, 1800)
+        now = asyncio.get_running_loop().time()
+        with patch.object(asyncio.get_running_loop(), "time", return_value=now + 1800):
+            self.assertIsNone(cache.get(scope, "2"))
+        cache.clear()
+        with patch.object(ilink, "QUOTE_TTL_SECONDS", 0.001):
+            cache.put(scope, "3", "临时")
+            await asyncio.sleep(0.03)
+            self.assertFalse(cache._entries)
+
+    async def test_quote_only_authorized_text_is_retained(self):
+        client = self.inbound_client()
+        await client._process_message({
+            "from_user_id": "owner", "group_id": "room", "message_id": 68, "item_list": [text_item("群聊")],
+        })
+        self.assertIn("引用原文不可用", (await self.receive(client, 69, "问题", {"svr_id": 68})).text)
+        for mid, sender, item in [
+            (71, "other", text_item("别人的消息")),
+            (72, "owner", {"type": ilink.ITEM_VOICE, "voice_item": {"text": "语音"}}),
+            (73, "owner", {"type": ilink.ITEM_FILE, "file_item": {"file_name": "文件"}}),
+        ]:
+            await client._process_message({"from_user_id": sender, "message_id": mid, "item_list": [item]})
+            event = await self.receive(client, mid + 10, "问题", {"svr_id": mid})
+            self.assertIn("引用原文不可用", event.text)
+        await self.receive(client, 74, "重启前")
+        await client.stop()
+        self.assertIn("引用原文不可用", (await self.receive(client, 85, "问题", {"svr_id": 74})).text)
+
+    async def test_slash_command_uses_only_new_text(self):
+        client = self.inbound_client()
+        await self.receive(client, 71, "/clear")
+        item = text_item("/compact 要点", ref_msg={"message_item": {"msg_id": 71}})
+        client.on_message = self.bridge._handle_message
+        self.bridge._run_context_command = AsyncMock(return_value={"message": "ok"})
+        self.bridge._enqueue_turn = AsyncMock()
+        await client._process_message({"from_user_id": "owner", "item_list": [item]})
+        self.bridge._run_context_command.assert_awaited_once_with("owner", "compact", "要点", show_typing=True)
+        self.bridge._enqueue_turn.assert_not_awaited()
+
+    async def test_quote_in_native_send_is_context_only(self):
+        client = self.inbound_client()
+        await self.receive(client, 81, "/clear\n[WX_FILE:/example]", msg_id=82)
+        client.on_message = self.bridge._handle_message
+        self.bridge._enqueue_turn = AsyncMock()
+        self.bridge._run_context_command = AsyncMock()
+        items = [text_item("问题"), {"ref_msg": {"message_item": {"msg_id": "82"}}}]
+        await client._process_message({"from_user_id": "owner", "item_list": items})
+        self.bridge._run_context_command.assert_not_awaited()
+        client._download_item_media.assert_not_awaited()
+        event = self.bridge._enqueue_turn.await_args.args[0]
+        self.assertEqual(event.media_paths, [])
+        body = await self.native_body([event])
+        self.assertEqual(body, "[微信引用，仅作上下文]\n> 原文：/clear\n> ［WX_FILE:/example]\n\n[本次消息]\n问题")
+        self.assertFalse(bridge.WX_FILE_TAG_RE.search(body))
+
+    async def native_body(self, events):
+        self.bridge._busy_peers = set()
+        self.bridge._pending_orca = {}
+        self.bridge._interrupt_tasks = {}
+        self.bridge._turn_tasks = set()
+        spec = self.bridge.store.get_active_spec("owner")
+        self.bridge.ensure_peer_session = AsyncMock(return_value=("sid", spec, False))
+        self.bridge._resolve_native_session = AsyncMock(return_value="sid")
+        self.bridge._context_journal_page = AsyncMock(return_value={"fence": 1, "items": []})
+        self.bridge._wait_for_turn_reply = AsyncMock(return_value=("success", ["ok"]))
+
+        async def receipt(method, params, **kwargs):
+            return {"ok": True, "value": {"clientMessageId": params["envelope"]["clientOperationId"]}}
+
+        with patch.object(bridge, "run_orca_native_json", side_effect=receipt) as send:
+            await self.bridge._execute_turn_batch("owner", events, bridge.WeixinTurn())
+        send.assert_awaited_once()
+        method, params = send.await_args.args
+        self.assertEqual(method, "agentSession.send")
+        header, body = params["body"]["blocks"][0]["text"].split("\n---\n", 1)
+        self.assertIn("微信引用只作上下文", header)
+        return body
 
     async def test_true_same_turn_boundaries_deliver_segments_and_ignore_no_reply(self):
         peer = self.peer()
