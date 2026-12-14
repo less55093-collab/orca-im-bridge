@@ -62,9 +62,14 @@ BACKOFF_DELAY_SECONDS = 30.0
 SESSION_EXPIRED_ERRCODE = -14
 RATE_LIMIT_ERRCODE = -2
 MESSAGE_DEDUP_TTL_SECONDS = 300
+MAX_QUOTE_DEPTH = 5
+QUOTE_TTL_SECONDS = 30 * 60
+QUOTE_LIMIT = 100
+QUOTE_HEADER = "[微信引用，仅作上下文]"
 
 MEDIA_IMAGE, MEDIA_VIDEO, MEDIA_FILE, MEDIA_VOICE = 1, 2, 3, 4
 ITEM_TEXT, ITEM_IMAGE, ITEM_VOICE, ITEM_FILE, ITEM_VIDEO = 1, 2, 3, 4, 5
+MEDIA_ITEM_TYPES = (ITEM_IMAGE, ITEM_VOICE, ITEM_FILE, ITEM_VIDEO)
 MSG_TYPE_BOT, MSG_STATE_FINISH = 2, 2
 TYPING_START, TYPING_STOP = 1, 2
 
@@ -566,27 +571,167 @@ _video_item = partial(_media_item, ITEM_VIDEO)
 _voice_item = partial(_media_item, ITEM_VOICE)
 
 
-def _extract_text(item_list: List[Dict[str, Any]]) -> str:
+def _server_ids(*values: Any) -> Tuple[str, ...]:
+    """Keep distinct wire IDs in order. Reject the set if any supplied ID is invalid."""
+    result = []
+    for value in values:
+        if value is None or value == "":
+            continue
+        if type(value) is int and 0 < value < 2**64:
+            value = str(value)
+        if not isinstance(value, str) or not value.isprintable() or re.search(r"\s", value):
+            return ()
+        if value.startswith("orca-wx-") or value.strip("0") == "" or re.fullmatch(r"-[0-9]+", value):
+            return ()
+        if value not in result:
+            result.append(value)
+    return tuple(result)
+
+
+def _inbound_text_record(message, items) -> Tuple[Tuple[str, ...], str]:
+    """Only a unique text item can bind its own ID and its parent message ID."""
+    record = ((), "")
+    for item in items:
+        payload = item.get("text_item")
+        if item.get("type") != ITEM_TEXT or not isinstance(payload, dict):
+            continue
+        raw = payload.get("text")
+        if not isinstance(raw, str) or not raw.strip():
+            continue
+        if record[1]:
+            return (), ""
+        record = (_server_ids(message.get("message_id"), item.get("msg_id")), raw)
+    return record
+
+
+_QuoteScope = Tuple[str, str]  # account, chat
+_QuoteKey = Tuple[bool, Tuple[str, ...]]  # outbound, ordered server IDs
+
+
+class _QuoteCache:
+    """Process-local text only, in arrival order within each (account, chat)."""
+
+    def __init__(self):
+        self._entries: Dict[_QuoteScope, Dict[_QuoteKey, Tuple[str, asyncio.TimerHandle]]] = {}
+        self._index: Dict[Tuple[_QuoteScope, str], Optional[_QuoteKey]] = {}
+
+    def _remove(self, scope: _QuoteScope, key: _QuoteKey) -> None:
+        bucket = self._entries[scope]
+        _, timer = bucket.pop(key)
+        timer.cancel()
+        for mid in key[1]:
+            # Never resurrect a disputed ID as its older claimant ages out.
+            if self._index[scope, mid] is not None or not any(mid in ids for _, ids in bucket):
+                del self._index[scope, mid]
+        if not bucket:
+            del self._entries[scope]
+
+    def get(self, scope: _QuoteScope, mid: str, *other_ids: str) -> Optional[str]:
+        key = self._index.get((scope, mid))
+        if key is None or any(self._index.get((scope, other)) != key for other in other_ids):
+            return None
+        text, timer = self._entries[scope][key]
+        if timer.when() <= asyncio.get_running_loop().time():
+            self._remove(scope, key)
+            return None
+        return text
+
+    def block(self, scope: _QuoteScope, ids: Tuple[str, ...]) -> None:
+        for mid in ids:
+            if (scope, mid) in self._index:
+                self._index[scope, mid] = None
+
+    def put(
+        self,
+        scope: _QuoteScope,
+        ids: str | Tuple[str, ...],
+        text: str,
+        *,
+        duplicate: bool = False,
+        outbound: bool = False,
+    ) -> None:
+        if not ids or not text or not all(scope):
+            return
+        if isinstance(ids, str):
+            ids = (ids,)
+        key = (outbound, ids)
+        bucket = self._entries.get(scope, {})
+        if key in bucket and bucket[key][0] == text:
+            return
+        if duplicate or key in bucket:
+            # A replay cannot add a new alias or refresh the original lifetime.
+            self.block(scope, ids)
+            return
+        timer = asyncio.get_running_loop().call_later(QUOTE_TTL_SECONDS, lambda: self._remove(scope, key))
+        bucket = self._entries.setdefault(scope, {})
+        bucket[key] = (text, timer)
+        for mid in ids:
+            self._index[scope, mid] = None if (scope, mid) in self._index else key
+        if len(bucket) > QUOTE_LIMIT:
+            self._remove(scope, next(iter(bucket)))
+
+    def clear(self) -> None:
+        for bucket in self._entries.values():
+            for _, timer in bucket.values():
+                timer.cancel()
+        self._entries.clear()
+        self._index.clear()
+
+
+def _quote_lines(
+    item_list: List[Dict[str, Any]], lookup: Optional[Callable[..., Optional[str]]] = None
+) -> List[str]:
+    quotes = []
+    covered_titles = set()
+    for root in item_list:
+        item = root
+        for depth in range(1, MAX_QUOTE_DEPTH + 1):
+            ref = item.get("ref_msg")
+            if not isinstance(ref, dict):
+                break
+            title = ref.get("title")
+            title = title.strip() if isinstance(title, str) else ""
+            item = ref.get("message_item")
+            if not isinstance(item, dict):
+                item = {}
+            payload = item.get("text_item")
+            original = payload.get("text") if isinstance(payload, dict) else None
+            if item.get("type") in MEDIA_ITEM_TYPES:
+                quotes.append((depth, "媒体", title))
+                covered_titles.add(title)
+                continue
+            if not isinstance(original, str) or not original.strip():
+                ids = _server_ids(ref.get("svr_id"), item.get("msg_id"))
+                original = lookup(*ids) if ids and lookup else None
+            if original:
+                quotes.append((depth, "原文", original.strip()))
+                covered_titles.update((title, original.strip()))
+            elif title:
+                quotes.append((depth, "摘要", title))
+            elif "svr_id" in ref or "msg_id" in item:
+                quotes.append((depth, "引用原文不可用", ""))
+
+    # A later item can provide the full text for an earlier title-only reference.
+    lines = []
+    seen = set()
+    for depth, kind, value in quotes:
+        if (kind, value) in seen or (kind == "摘要" and value in covered_titles):
+            continue
+        seen.add((kind, value))
+        # Keep each line inside the quote and make echoed attachment tags inert.
+        value = value.replace("[WX_FILE:", "［WX_FILE:")
+        prefix = ">" * depth + " "
+        label = f"{kind}：{value}" if value else kind
+        lines.extend(prefix + line for line in label.splitlines())
+    return lines
+
+
+def _message_text(item_list: List[Dict[str, Any]]) -> str:
     for item in item_list:
         if item.get("type") == ITEM_TEXT:
             text = str((item.get("text_item") or {}).get("text") or "")
-            ref = item.get("ref_msg") or {}
-            ref_item = ref.get("message_item") or {}
-            if ref_item.get("type") in {ITEM_IMAGE, ITEM_VIDEO, ITEM_FILE, ITEM_VOICE}:
-                title = ref.get("title") or ""
-                return f"[引用媒体: {title}]\n{text}".strip() if title else f"[引用媒体]\n{text}".strip()
-            if ref_item:
-                parts = [
-                    p
-                    for p in (
-                        str(ref["title"]) if ref.get("title") else "",
-                        _extract_text([ref_item]),
-                    )
-                    if p
-                ]
-                if parts:
-                    return f"[引用: {' | '.join(parts)}]\n{text}".strip()
-            return text
+            if text.strip():
+                return text
     for item in item_list:
         if item.get("type") == ITEM_VOICE:
             voice_item = item.get("voice_item") or {}
@@ -596,8 +741,23 @@ def _extract_text(item_list: List[Dict[str, Any]]) -> str:
     return ""
 
 
+def _extract_text(
+    item_list: List[Dict[str, Any]], lookup: Optional[Callable[..., Optional[str]]] = None
+) -> str:
+    text = _message_text(item_list)
+    # The bridge parses commands and their arguments from this same string.
+    if re.match(r"^/[a-zA-Z][a-zA-Z0-9_-]*(?:\s|$)", text.lstrip()):
+        return text
+    if not text and not any(item.get("type") in MEDIA_ITEM_TYPES for item in item_list):
+        return text
+    quotes = _quote_lines(item_list, lookup)
+    if not quotes:
+        return text
+    return "\n".join([QUOTE_HEADER, *quotes, "", "[本次消息]", text]).strip()
+
+
 def _guess_chat_type(message: Dict[str, Any], account_id: str) -> Tuple[str, str]:
-    room_id = str(message.get("room_id") or message.get("chat_room_id") or "").strip()
+    room_id = str(message.get("room_id") or message.get("chat_room_id") or message.get("group_id") or "").strip()
     to_user_id = str(message.get("to_user_id") or "").strip()
     if room_id or (to_user_id and account_id and to_user_id != account_id and message.get("msg_type") == 1):
         return "group", room_id or to_user_id or str(message.get("from_user_id") or "")
@@ -639,6 +799,7 @@ class WeixinILinkClient:
 
         self.token_store = ContextTokenStore(accounts_dir)
         self.typing_cache = TypingTicketCache()
+        self._quotes = _QuoteCache()
         self.dedup = MessageDeduplicator()
         self._fallback = MessageDeduplicator(7)
         self._incoming = asyncio.Lock()
@@ -704,6 +865,7 @@ class WeixinILinkClient:
         for pending in self._inbound_tasks:
             pending.cancel()
         await asyncio.gather(*self._inbound_tasks, return_exceptions=True)
+        self._quotes.clear()
         for attr in ("_poll_session", "_send_session"):
             sess = getattr(self, attr)
             if sess and not sess.closed:
@@ -856,19 +1018,6 @@ class WeixinILinkClient:
             message_id = str(message.get("message_id") or "").strip()
             if not sender_id or sender_id == self.account_id:
                 return
-            if message_id and self.dedup.is_duplicate(message_id):
-                return
-
-            item_list = message.get("item_list") or []
-            text = _extract_text(item_list)
-            if text and not any(
-                it.get("type") in {ITEM_IMAGE, ITEM_VIDEO, ITEM_FILE, ITEM_VOICE} for it in item_list
-            ):
-                if not message_id and self._fallback.is_duplicate(
-                    f"content:{sender_id}:{hashlib.md5(text.encode()).hexdigest()}"
-                ):
-                    return
-
             chat_type, chat_id = _guess_chat_type(message, self.account_id)
             if chat_type == "group":
                 if not self._is_group_allowed(chat_id):
@@ -876,6 +1025,32 @@ class WeixinILinkClient:
             elif not self._is_dm_allowed(sender_id):
                 logger.warning("Blocked unauthorized DM from %s", safe_id(sender_id))
                 return
+
+            item_list = message.get("item_list") or []
+            scope = (self.account_id, chat_id)
+            ids, raw = _inbound_text_record(message, item_list)
+            if not ids:
+                # Even an unindexable message can make a previously seen ID ambiguous.
+                self._quotes.block(scope, _server_ids(message.get("message_id")))
+                for item in item_list:
+                    self._quotes.block(scope, _server_ids(item.get("msg_id")))
+            dedup_id = message_id or (ids[0] if ids else "")
+            if dedup_id and self.dedup.is_duplicate(dedup_id):
+                self._quotes.put(scope, ids, raw, duplicate=True)
+                return
+
+            def lookup(*reference_ids: str) -> Optional[str]:
+                # A reference cannot identify the message currently being received.
+                if any(mid in ids for mid in reference_ids):
+                    return None
+                return self._quotes.get(scope, *reference_ids)
+
+            text = _extract_text(item_list, lookup)
+            if text and not dedup_id and not any(it.get("type") in MEDIA_ITEM_TYPES for it in item_list):
+                if self._fallback.is_duplicate(f"content:{sender_id}:{hashlib.md5(text.encode()).hexdigest()}"):
+                    return
+            # Resolve first, then retain only the new text, before any batching.
+            self._quotes.put(scope, ids, raw)
 
             context_token = str(message.get("context_token") or "").strip()
             if context_token:
@@ -888,9 +1063,12 @@ class WeixinILinkClient:
             media_paths: List[str] = []
             media_types: List[str] = []
             for item in item_list:
-                ref_item = (item.get("ref_msg") or {}).get("message_item")
+                ref = item.get("ref_msg")
+                ref_item = ref.get("message_item") if isinstance(ref, dict) else None
                 candidates = (item, ref_item) if isinstance(ref_item, dict) else (item,)
                 for cand in candidates:
+                    if cand.get("type") not in MEDIA_ITEM_TYPES:
+                        continue
                     path, mime = await self._download_item_media(cand)
                     if path:
                         media_paths.append(path)
@@ -1045,13 +1223,20 @@ class WeixinILinkClient:
                         raise RuntimeError(
                             f"iLink sendmessage error: ret={ret} errcode={errcode} errmsg={errmsg}"
                         )
-                    return
                 except Exception as exc:
                     last_error = exc
                     if attempt >= self._send_chunk_retries:
                         break
                     attempt += 1
                     await asyncio.sleep(self._send_chunk_retry_delay_seconds * attempt)
+                else:
+                    # Index outside the retry handler. A cache error must never resend a chunk.
+                    ids = _server_ids(resp.get("message_id"))
+                    valid_status = all(type(resp.get(k, 0)) is int for k in ("ret", "errcode"))
+                    if ids and ids[0] != client_id and valid_status:
+                        with contextlib.suppress(Exception):
+                            self._quotes.put((self.account_id, chat_id), ids, chunk, outbound=True)
+                    return
             assert last_error is not None
             raise last_error
 
