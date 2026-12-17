@@ -12,6 +12,29 @@ from pathlib import Path
 from .orca import creation_flags
 
 
+def local_host(row):
+    # bot list includes paired computers even with --environment local.
+    return (
+        row.get("server") is None
+        and row.get("hostId", "local") == "local"
+        and row.get("isLocal", True) is True
+        and not any(
+            row.get(k)
+            for k in (
+                "remote",
+                "isRemote",
+                "on",
+                "onClient",
+                "onServer",
+                "serverId",
+                "clientId",
+                "paired",
+                "hostName",
+            )
+        )
+    )
+
+
 def find_orca():
     binary = next(
         (
@@ -64,8 +87,8 @@ def discover(bot=None, cwd=None):
             )
         return response["result"]
 
-    bots = query("bot", "list")["bots"]
-    result = query("worktree", "ps", "--limit", "500")
+    bots = [row for row in query("bot", "list", "--environment", "local")["bots"] if local_host(row)]
+    result = query("worktree", "ps", "--limit", "500", "--environment", "local")
     if result.get("truncated"):
         raise ValueError("Orca worktree list truncated at 500; cannot verify Bot home")
     trees = result["worktrees"]
@@ -91,7 +114,8 @@ def discover(bot=None, cwd=None):
         for t in trees
         if t.get("bot") == selected["name"]
         and t.get("botHome")
-        and t.get("hostId", "local") == "local"
+        and local_host(t)
+        and t.get("botId", selected.get("id")) == selected.get("id")
         and not t.get("isArchived")
     ]
     if len(homes) != 1:

@@ -124,6 +124,7 @@ logger = logging.getLogger("orca.qq.bridge")
 class QQTurn:
     marker: str = dataclasses.field(default_factory=lambda: uuid.uuid4().hex[:12])
     superseded: bool = False
+    bot: bots.Bot | None = None
     batch: list = dataclasses.field(default_factory=list)
     delivering: bool = False
     native_sid: str = ""
@@ -237,6 +238,7 @@ class OrcaQQBridge:
         self.store = SessionStore(SESSIONS_PATH, {**SETTINGS, **config})
         self.bots = bots.BotMenu(self, run_orca_json, run_orca_native_json)
         self.qq = QQBot(config, CACHE_DIR, STATE_DIR, self.on_qq_message)
+        self.qq.inbound_gate = self.bots
         self._peer_locks: Dict[str, asyncio.Lock] = {}
         self._busy_peers: set[str] = set()
         self._active_turns: Counter[str] = Counter()
@@ -253,8 +255,8 @@ class OrcaQQBridge:
         self._debounce_batches: Dict[str, List[InboundQQMessage]] = {}
         self._debounce_tasks: Dict[str, asyncio.Task[None]] = {}
         self._foreground: Dict[str, Tuple[QQTurn, asyncio.Task[None]]] = {}
-        self._pending_orca: Dict[Tuple[str, str], QQTurn] = {}
-        self._interrupt_tasks: Dict[Tuple[str, str], asyncio.Task[None]] = {}
+        self._pending_orca: Dict[bots.Lane, QQTurn] = {}
+        self._interrupt_tasks: Dict[bots.Lane, asyncio.Task[None]] = {}
         self._turn_tasks: set[asyncio.Task[Any]] = set()
         self._ipc_server: Optional[asyncio.AbstractServer] = None
         self._ipc_clients: set[asyncio.Task[Any]] = set()
@@ -369,9 +371,7 @@ class OrcaQQBridge:
         if target.get("kind") != "chat" or target.get("orcaSessionId") != sid:
             raise RuntimeError("无法确认当前 Orca 会话。请在 Orca 核对会话后重试。")
         places = target.get("places") or []
-        bot = bots.current.get()
-        if bot and any(p.get("worktreeId", bot.worktree) != bot.worktree for p in places):
-            raise RuntimeError(bots.UNAVAILABLE)
+        bots.verify_places(target)
         if not places:
             return sid
         pane_key = str(places[0].get("paneKey") or "")
@@ -393,6 +393,8 @@ class OrcaQQBridge:
 
     async def _build_recent_context_snippet(self, session_id: str, max_messages: int = 6) -> str:
         try:
+            if not await bots.owns(run_orca_json, session_id):
+                return ""
             _, entries = await self._read_session_entries(session_id, limit=30)
         except Exception:
             return ""
@@ -439,7 +441,7 @@ class OrcaQQBridge:
         if (resp.get("ok") is not True or not isinstance(sid, str) or not sid.strip()
                 or not await bots.owns(run_orca_json, sid)):
             raise RuntimeError("Orca did not confirm a new chat for this Bot")
-        chat_title = f"QQ · {bots.name(BOT_NAME)} ({spec.label})"
+        chat_title = f"QQ · {bots.title_name(BOT_NAME)} ({spec.label})"
         try:
             await run_orca_json("chat", "rename", "--session", sid, "--name", chat_title)
         except Exception:
@@ -468,7 +470,9 @@ class OrcaQQBridge:
         sid = peer["sessions"].get(spec.key, "")
         created = force_new or not sid or not await self._session_is_alive(sid)
         if created:
+            spec = self.store.launch_spec(spec)
             sid = await self._create_session(spec)
+            self.store.record_default(peer_id, spec)
         if created:
             previous_for_model = peer["sessions"].get(spec.key)
             if previous_for_model:
@@ -496,13 +500,14 @@ class OrcaQQBridge:
             self._debounce_batches.setdefault(peer_id, [])[:0] = turn.batch
             if peer_id not in self._debounce_tasks:
                 self._schedule_flush(peer_id)
-        key = (peer_id, turn.native_sid)
+        key = bots.lane(peer_id, turn.native_sid, turn.bot)
         if self._pending_orca.get(key) is turn and key not in self._interrupt_tasks:
             self._start_interrupt(key, turn)
         if not turn.delivering:
             task.cancel()
 
     async def _switch_model(self, peer_id: str, spec: ModelSpec, *, force_new=False):
+        self.bots.guard_model_change(peer_id)
         if (
             not force_new
             and spec.key == self.store.get_active_spec(peer_id).key
@@ -548,7 +553,7 @@ class OrcaQQBridge:
     async def _try_handle_slash_command(self, event: InboundQQMessage) -> bool:
         raw = (event.text or "").strip()
         if bots.command(raw) in {"/bot", "/b"}:
-            await self.bots.handle(event, self._send_notice)
+            await self.bots.handle(event, self.qq.send_text)
             return True
         if not raw.startswith("/") or event.media_paths:
             return False
@@ -574,12 +579,11 @@ class OrcaQQBridge:
         if cmd == "/status":
             status = await self._status_for(peer_id)
             msg = (
-                f"📡 {bots.name(BOT_NAME)} QQ 网关状态\n"
                 f"- 状态：{status['session_state']}\n"
                 f"- 模型：{status['active_model']} ({status['model_label']})\n"
                 f"- Orca 会话：{status['session_id'] or '尚未创建'}"
             )
-            await self._send_notice(peer_id, msg)
+            await self.qq.send_text(peer_id, f"📡 {bots.name(BOT_NAME)} QQ 网关状态\n" + plain_text(msg))
             return True
 
         if cmd in {"/model", "/models", "/m", "/new", "/reset"}:
@@ -603,15 +607,15 @@ class OrcaQQBridge:
                 if len(parts) >= 3 and parts[2].strip():
                     await self._enqueue_turn(dataclasses.replace(event, text=parts[2].strip()))
                 else:
-                    await self._send_notice(peer_id, f"{bots.name(BOT_NAME)} 已在使用 {spec.label} ({spec.key})")
+                    await self.qq.send_text(peer_id, f"{bots.name(BOT_NAME)} 已在使用 {plain_text(spec.label)} ({spec.key})")
                 return True
-            sid, _, created = await self._switch_model(peer_id, spec, force_new=force_new)
+            sid, spec, created = await self._switch_model(peer_id, spec, force_new=force_new)
             if len(parts) >= 3 and parts[2].strip():
                 await self._enqueue_turn(dataclasses.replace(event, text=parts[2].strip()), interrupt=False)
             verb = f"{bots.name(BOT_NAME)} 新建会话" if force_new else "已切换模型"
-            await self._send_notice(
+            await self.qq.send_text(
                 peer_id,
-                f"✅ {verb}：{spec.label} ({spec.key})\n"
+                f"✅ {verb}：{plain_text(spec.label)} ({spec.key})\n"
                 f"- 会话：{sid[:8]}…（{'新建' if created else '复用'}）",
             )
             return True
@@ -646,6 +650,8 @@ class OrcaQQBridge:
                 return {"ok": False, "error": busy_message}
 
             try:
+                if not await bots.owns(run_orca_json, sid):
+                    return {"ok": False, "error": "当前会话已关闭，请发 /new。"}
                 show = await run_orca_json("agent", "show", f"orca_session_id:{sid}")
                 target = show.get("result") or {}
                 if target.get("kind") != "chat" or target.get("orcaSessionId") != sid:
@@ -655,7 +661,7 @@ class OrcaQQBridge:
                     return {"ok": False, "error": busy_message}
                 # The pane address names the current conversation, including successors of old clears.
                 native_sid = self._native_session_id(sid, target)
-                if (peer_id, native_sid) in self._pending_orca:
+                if bots.lane(peer_id, native_sid, bots.current.get()) in self._pending_orca:
                     return {
                         "ok": False,
                         "error": f"上一轮消息还在等待确认，请先发新消息重试或使用 `/new` 切换会话，再发 `/{command}`。",
@@ -1023,12 +1029,14 @@ class OrcaQQBridge:
                 if turn is not None:
                     turn.delivering = False
 
-    def _forget_interrupt(self, key: Tuple[str, str], task: asyncio.Task[None]) -> None:
+    def _forget_interrupt(self, key: bots.Lane, task: asyncio.Task[None]) -> None:
         if self._interrupt_tasks.get(key) is task:
             del self._interrupt_tasks[key]
 
-    def _start_interrupt(self, key: Tuple[str, str], turn: QQTurn) -> asyncio.Task[None]:
-        task = asyncio.create_task(self._interrupt_turn(key, turn), name="qq-interrupt")
+    def _start_interrupt(self, key: bots.Lane, turn: QQTurn) -> asyncio.Task[None]:
+        # Supersession often originates in an unscoped gateway callback.
+        with bots.use(turn.bot):
+            task = asyncio.create_task(self._interrupt_turn(key, turn), name="qq-interrupt")
         self._interrupt_tasks[key] = task
         self._track_turn_task(task)
 
@@ -1039,11 +1047,13 @@ class OrcaQQBridge:
         task.add_done_callback(forget_settled)
         return task
 
-    async def _settle_previous_turn(self, key: Tuple[str, str]) -> None:
+    async def _settle_previous_turn(self, key: bots.Lane) -> None:
         # Retire work from other sessions in the background. Only the target
         # session's Stop can hold its next send behind the native barrier.
         for old_key, previous in list(self._pending_orca.items()):
-            if old_key[0] != key[0] or old_key == key:
+            if old_key[0] != key[0] or old_key == key or old_key[2:] != key[2:]:
+                continue
+            if previous.bot and previous.store_sid not in self.store.peer(key[0])["sessions"].values():
                 continue
             previous.superseded = True
             task = self._interrupt_tasks.get(old_key)
@@ -1069,7 +1079,7 @@ class OrcaQQBridge:
                 if task.done():
                     self._forget_interrupt(key, task)
 
-    def _clear_pending_turn(self, key: Tuple[str, str], turn: QQTurn) -> None:
+    def _clear_pending_turn(self, key: bots.Lane, turn: QQTurn) -> None:
         if self._pending_orca.get(key) is turn:
             del self._pending_orca[key]
 
@@ -1081,6 +1091,7 @@ class OrcaQQBridge:
     ) -> None:
         try:
             async with self.bots.scope(peer_id):
+                turn.bot = bots.current.get()
                 await self._dispatch_batch(peer_id, batch, turn)
         except bots.RouteError:
             if not turn.superseded and not self._stopping:
@@ -1090,12 +1101,12 @@ class OrcaQQBridge:
         session_id = ""
         self._busy_peers.add(peer_id)
         try:
-            session_id, spec, _ = await self.ensure_peer_session(peer_id)
+            session_id, spec, _ = await self.bots.session_for(peer_id, batch)
             self._active_turns[session_id] += 1
             turn.peer_id = peer_id
             turn.store_sid = session_id
             turn.native_sid = await self._resolve_native_session(session_id)
-            key = (peer_id, turn.native_sid)
+            key = bots.lane(peer_id, turn.native_sid, turn.bot)
             await self._settle_previous_turn(key)
 
             peer = self.store.peer(peer_id)
@@ -1112,8 +1123,7 @@ class OrcaQQBridge:
                     self.store.save()
             prev_sid = str(peer.get("pending_handoff_from") or "").strip()
             handoff_context = ""
-            if (prev_sid and prev_sid != session_id and prev_sid in peer["sessions"].values()
-                    and await bots.owns(run_orca_json, prev_sid)):
+            if prev_sid and prev_sid != session_id and prev_sid in peer["sessions"].values():
                 handoff_context = await self._build_recent_context_snippet(prev_sid)
 
             text = self._compose_orca_envelope(
@@ -1730,9 +1740,14 @@ class OrcaQQBridge:
                 return record
         return {}
 
-    async def _interrupt_turn(self, key: Tuple[str, str], turn: QQTurn) -> None:
+    async def _pending_record(self, turn, page):
+        return await self._find_qq_turn(turn, page)
+
+    async def _interrupt_turn(self, key: bots.Lane, turn: QQTurn) -> None:
         try:
             async with deadline(INTERRUPT_TIMEOUT_SECONDS):
+                if turn.bot:
+                    await self.bots.check_turn(turn)
                 while True:
                     dispatch = turn.dispatch
                     if (
@@ -1990,7 +2005,7 @@ class OrcaQQBridge:
             or self._debounce_batches.get(peer_id)
             or self._switching[peer_id]
             or sid in self._active_turns
-            or pdata.get("active_model", DEFAULT_MODEL_KEY) != model
+            or self.store.get_active_spec(peer_id).key != model
             or (pdata.get("sessions") or {}).get(model) != sid
         )
 
@@ -2054,17 +2069,10 @@ class OrcaQQBridge:
     async def _check_watcher_peer(self, peer_id: str, pdata: dict) -> None:
         if not self.qq.allowed(peer_id) or not isinstance(pdata, dict):
             return
-        if peer_id in self.store.routes:
-            pdata = self.store.peer(peer_id)
-        model = pdata.get("active_model", DEFAULT_MODEL_KEY)
-        sid = (pdata.get("sessions") or {}).get(model)
-        lock = self._peer_lock(peer_id)
-        if not sid or sid in self._active_turns or self._debounce_batches.get(peer_id) or lock.locked():
-            return
-        async with lock, self.bots.scope(peer_id, verify_chat=True, watcher=True):
-            native_sid = await self._resolve_native_session(sid)
-            if (peer_id, native_sid) in self._pending_orca:
+        async with self.bots.watching(peer_id) as target:
+            if target is None:
                 return
+            pdata, model, sid, native_sid = target
             # One history read per poll; everything below reuses this page.
             page = await self._context_journal_page(native_sid, limit=100)
             if not self._watcher_lane_current(peer_id, pdata, model, sid):
@@ -2156,7 +2164,7 @@ class OrcaQQBridge:
         if self._stopping or not self.qq.allowed(peer_id):
             return {"ok": False, "error": "Destination is not on the QQ allowlist"}
         try:
-            async with self.bots.scope(
+            async with self.bots.control(
                 peer_id, verify_chat=action in {"status", "clear", "compact"}, manual=action == "send"
             ):
                 return await self._dispatch_active_ipc(peer_id, action, req)
@@ -2176,7 +2184,7 @@ class OrcaQQBridge:
             spec = resolve(raw, self.bots.models(peer_id).lookup) if isinstance(raw, str) else None
             if not spec:
                 return {"ok": False, "error": "Unknown model. Run qq-ctl model for choices"}
-            sid, _, created = await self._switch_model(peer_id, spec, force_new=req.get("force_new") is True)
+            sid, spec, created = await self._switch_model(peer_id, spec, force_new=req.get("force_new") is True)
             return {
                 "ok": True,
                 "active_model": spec.key,
@@ -2294,6 +2302,7 @@ def main(argv=None) -> int:
             if not args.name:
                 if args.new or args.to:
                     parser.error("model --new/--to requires a model name")
+                print("Static presets for the installation Bot. Use /model in the DM for the active Bot.")
                 for spec in MODEL_PRESETS:
                     print(f"{spec.key:16s} {spec.label} ({spec.agent}:{spec.model}:{spec.effort or '-'})")
                 return 0

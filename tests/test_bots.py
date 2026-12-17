@@ -69,7 +69,7 @@ class Runtime(OrcaStub):
         if cmd == ("worktree", "ps"):
             return {"ok": True, "result": {"worktrees": self.trees, "truncated": self.truncated}}
         if cmd == ("bot", "chats"):
-            if not any(t["bot"] == args[3] and t["path"] == str(home) for t in self.trees):
+            if not any(t["worktreeId"] == "folder:" + args[3] and t["path"] == str(home) for t in self.trees):
                 raise AssertionError("wrong home for chats")
             return {
                 "ok": True,

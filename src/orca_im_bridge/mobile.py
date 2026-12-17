@@ -268,6 +268,8 @@ class ModelMenu:
     async def _read(self, peer):
         active = self.bridge.store.get_active_spec(peer)
         sid = self.bridge.store.peer(peer)["sessions"].get(active.key, "")
+        if sid and not await self.bridge._session_is_alive(sid):
+            sid = ""
         current, (catalog, truncated) = await asyncio.gather(
             _current(self.bridge, self.cli, self.native, active, sid),
             _catalog(self.cli, self.worktree, active),

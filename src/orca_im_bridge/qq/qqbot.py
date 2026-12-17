@@ -206,6 +206,7 @@ class InboundQQMessage:
     text: str
     media_paths: tuple[str, ...] = ()
     media_types: tuple[str, ...] = ()
+    pinned: tuple | None = None
 
 
 @dataclasses.dataclass
@@ -370,7 +371,8 @@ class QQBot:
         self._send_locks: dict[str, asyncio.Lock] = {}
         self._reply: dict[str, PassiveReply] = {}
         self._seen: dict[tuple[str, str], float] = {}
-        self._events: asyncio.Queue[tuple[str, str, dict]] = asyncio.Queue(maxsize=128)
+        self.inbound_gate = None
+        self._events: asyncio.Queue[tuple[str, str, dict, tuple | None]] = asyncio.Queue(maxsize=128)
         self._runner: asyncio.Task | None = None
         self._consumer: asyncio.Task | None = None
         self._session_id = ""
@@ -755,7 +757,8 @@ class QQBot:
             self._seen.pop(next(iter(self._seen)))
 
         try:
-            self._events.put_nowait((peer, msg_id, data))
+            stamp = self.inbound_gate.arrival(peer) if self.inbound_gate else None
+            self._events.put_nowait((peer, msg_id, data, stamp))
         except asyncio.QueueFull:
             raise QQError("gateway inbound queue full") from None
         self._seen[key] = now + SEEN_WINDOW
@@ -776,18 +779,29 @@ class QQBot:
 
     async def _consume(self):
         while True:
-            peer, msg_id, data = await self._events.get()
+            peer, msg_id, data, stamp = await self._events.get()
             try:
-                await self._process_event(peer, msg_id, data)
+                # Pairing uses a challenge-only consumer, without a bridge gate.
+                if stamp is None:
+                    await self._process_event(peer, msg_id, data)
+                else:
+                    await self._process_event(peer, msg_id, data, stamp)
             except Exception as error:
                 logger.warning("QQ inbound handling failed for %s (%s)", safe_id(peer), type(error).__name__)
             finally:
                 self._events.task_done()
 
-    async def _process_event(self, peer: str, msg_id: str, data: dict):
+    async def _process_event(self, peer: str, msg_id: str, data: dict, stamp=None):
         if not self.allowed(peer):
             return
         raw = data.get("attachments")
+        text = data.get("content")
+        text = text if isinstance(text, str) else ""
+        if self.inbound_gate:
+            attached = raw is not None and raw != []
+            if reason := self.inbound_gate.refusal(peer, text, attached, stamp):
+                await self.send_text(peer, reason)
+                return
         paths, types = [], []
         failures = 0
         if isinstance(raw, list):
@@ -805,8 +819,6 @@ class QQBot:
         elif raw is not None:
             failures = 1
             _log_attachment_failure(peer, AttachmentError("invalid_metadata"))
-        text = data.get("content")
-        text = text if isinstance(text, str) else ""
         if failures:
             text = f"{text}\n\n[有 {failures} 个 QQ 附件未能下载]".strip()
         if text.strip() or paths:

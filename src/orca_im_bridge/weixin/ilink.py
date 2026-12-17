@@ -104,6 +104,7 @@ class InboundWeixinMessage:
     media_paths: List[str]
     media_types: List[str]
     timestamp: float
+    pinned: tuple | None = None
 
 
 def safe_id(value: Optional[str], keep: int = 10) -> str:
@@ -801,6 +802,7 @@ class WeixinILinkClient:
         self.typing_cache = TypingTicketCache()
         self._quotes = _QuoteCache()
         self._scoped_quotes = False
+        self.inbound_gate = None
         self.dedup = MessageDeduplicator()
         self._fallback = MessageDeduplicator(7)
         self._incoming = asyncio.Lock()
@@ -936,11 +938,14 @@ class WeixinILinkClient:
                     continue
 
                 consecutive_failures = 0
+                # A whole poll result has already arrived, including rows
+                # delayed below by the in-flight task limit.
+                stamp = self.inbound_gate.arrival(self.owner_user_id) if self.inbound_gate else None
                 for message in response.get("msgs") or []:
                     # Keep fetching while a previous media download holds the ordered lock.
                     if len(self._inbound_tasks) >= 128:
                         await asyncio.wait(self._inbound_tasks, return_when=asyncio.FIRST_COMPLETED)
-                    task = asyncio.create_task(self._handle_raw_message(message))
+                    task = asyncio.create_task(self._handle_raw_message(message, stamp))
                     self._inbound_tasks.add(task)
                     task.add_done_callback(self._inbound_tasks.discard)
 
@@ -1014,12 +1019,14 @@ class WeixinILinkClient:
         self._quotes.clear()
         self._scoped_quotes = True
 
-    async def _handle_raw_message(self, message):
+    async def _handle_raw_message(self, message, stamp=None):
+        if self.inbound_gate and stamp is None:
+            stamp = self.inbound_gate.arrival(self.owner_user_id)
         # One allowed sender. Preserve arrival order across slow CDN downloads.
         async with self._incoming:
-            await self._process_message(message)
+            await self._process_message(message, stamp)
 
-    async def _process_message(self, message):
+    async def _process_message(self, message, stamp=None):
         try:
             sender_id = str(message.get("from_user_id") or "").strip()
             message_id = str(message.get("message_id") or "").strip()
@@ -1046,6 +1053,24 @@ class WeixinILinkClient:
                 self._quotes.put(scope, ids, raw, duplicate=True)
                 return
 
+            context_token = str(message.get("context_token") or "").strip()
+            if context_token:
+                await self.token_store.set(self.account_id, sender_id, context_token)
+            if self.inbound_gate:
+                attached = False
+                for item in item_list:
+                    ref = item.get("ref_msg")
+                    source = ref.get("message_item") if isinstance(ref, dict) else None
+                    if item.get("type") in MEDIA_ITEM_TYPES or (
+                        isinstance(source, dict) and source.get("type") in MEDIA_ITEM_TYPES
+                    ):
+                        attached = True
+                        break
+                if reason := self.inbound_gate.refusal(chat_id, _message_text(item_list), attached, stamp):
+                    self._quotes.block(scope, ids)
+                    await self.send_text(chat_id, reason)
+                    return
+
             def lookup(*reference_ids: str) -> Optional[str]:
                 # A reference cannot identify the message currently being received.
                 if any(mid in ids for mid in reference_ids):
@@ -1071,9 +1096,6 @@ class WeixinILinkClient:
             # Resolve first, then retain only the new text, before any batching.
             self._quotes.put(scope, ids, raw)
 
-            context_token = str(message.get("context_token") or "").strip()
-            if context_token:
-                await self.token_store.set(self.account_id, sender_id, context_token)
             if self._poll_session and not self.typing_cache.get(sender_id):
                 asyncio.create_task(
                     self._fetch_typing_ticket(self._poll_session, sender_id, context_token or None)
