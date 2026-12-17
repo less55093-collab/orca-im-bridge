@@ -232,6 +232,8 @@ class SessionStore(bots.BotSessions):
 
 
 class OrcaQQBridge:
+    turn_type = QQTurn
+
     def __init__(self, config: Dict[str, Any]):
         self.config = config
         self.account_id = config["app_id"]
@@ -388,8 +390,7 @@ class OrcaQQBridge:
         self, session_id: str, limit: int = 40
     ) -> Tuple[str, List[Dict[str, Any]]]:
         resp = await run_orca_json("agent", "read", f"orca_session_id:{session_id}", "--limit", str(limit))
-        res = resp.get("result") or {}
-        return str(res.get("state") or "unknown"), list(res.get("entries") or [])
+        return bots.read_entries(resp, session_id)
 
     async def _build_recent_context_snippet(self, session_id: str, max_messages: int = 6) -> str:
         try:
@@ -480,7 +481,7 @@ class OrcaQQBridge:
                 peer["delivered_assistant_item_ids"].pop(previous_for_model, None)
                 peer["assistant_delivery_initialized"].pop(previous_for_model, None)
                 peer["abandoned_assistant_item_ids"].pop(previous_for_model, None)
-        peer["sessions"][spec.key] = sid
+        self.store.bind(peer, spec.key, sid)
         if force_new:
             peer["pending_handoff_from"] = None
         elif handoff and previous and previous != sid:
@@ -546,9 +547,9 @@ class OrcaQQBridge:
 
     # --- QQ commands ---
 
-    async def _send_notice(self, peer_id: str, text: str, **kwargs) -> None:
+    async def _send_notice(self, peer_id: str, text: str, **kwargs) -> list[str]:
         # Context command results also serve the CLI. Format only the QQ copy.
-        await self.qq.send_text(peer_id, plain_text(text), **kwargs)
+        return await self.qq.send_text(peer_id, plain_text(text), **kwargs)
 
     async def _try_handle_slash_command(self, event: InboundQQMessage) -> bool:
         raw = (event.text or "").strip()
@@ -661,6 +662,8 @@ class OrcaQQBridge:
                     return {"ok": False, "error": busy_message}
                 # The pane address names the current conversation, including successors of old clears.
                 native_sid = self._native_session_id(sid, target)
+                if not await self.bots.recovered(peer_id, bots.current.get(), sid):
+                    return {"ok": False, "error": bots.PENDING}
                 if bots.lane(peer_id, native_sid, bots.current.get()) in self._pending_orca:
                     return {
                         "ok": False,
@@ -800,6 +803,8 @@ class OrcaQQBridge:
     async def on_qq_message(self, event: InboundQQMessage) -> None:
         if self._stopping or not self.qq.allowed(event.chat_id):
             return
+        if event.arrival is None:
+            event = dataclasses.replace(event, arrival=self.bots.arrival(event.chat_id))
         # Wait for the verified owner's first DM so the welcome can use a
         # passive reply. Never consume a new quota slot on service restarts.
         if self.config.get("welcome_on_first_dm") and not self.store.data.get("welcomed"):
@@ -1081,6 +1086,7 @@ class OrcaQQBridge:
 
     def _clear_pending_turn(self, key: bots.Lane, turn: QQTurn) -> None:
         if self._pending_orca.get(key) is turn:
+            self.store.forget_send(turn)
             del self._pending_orca[key]
 
     async def _execute_turn_batch(
@@ -1145,6 +1151,7 @@ class OrcaQQBridge:
                 },
             )
             turn.operation_id = params["envelope"]["clientOperationId"]
+            self.store.journal_send(turn)
             turn.dispatch = asyncio.create_task(
                 run_orca_native_json("agentSession.send", params, timeout=45.0),
                 name="qq-native-send",
@@ -1187,7 +1194,7 @@ class OrcaQQBridge:
                 with contextlib.suppress(QQError):
                     await self._send_notice(
                         peer_id,
-                        "⚠️ 本轮处理失败，请在 Orca 查看会话。",
+                        str(exc) if isinstance(exc, bots.RouteError) else "⚠️ 本轮处理失败，请在 Orca 查看会话。",
                         should_send=lambda: not self._stopping and not turn.superseded,
                     )
         finally:
@@ -1879,7 +1886,7 @@ class OrcaQQBridge:
                             )
                             if terminal_failures >= TERMINAL_DELIVERY_ROUNDS:
                                 # The turn is finished; nothing is left to retire.
-                                self._clear_pending_turn((turn.peer_id, turn.native_sid), turn)
+                                self._clear_pending_turn(bots.lane(turn.peer_id, turn.native_sid, turn.bot), turn)
                                 raise error
                             await asyncio.sleep(TURN_POLL_SECONDS)
                             continue

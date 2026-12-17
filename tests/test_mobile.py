@@ -156,10 +156,15 @@ class PhoneTests(unittest.IsolatedAsyncioTestCase):
         self.catalogs["a"][1]["id"] = "latest"
         other = await self.send(app, "/model", OTHER)
         self.assertIn("【fresh】", other)
-        with patch.object(app.sender, "send_text", side_effect=RuntimeError("delivery failed")):
+        with patch.object(app.bots.models(PEER), "_read", side_effect=RuntimeError("catalog failed")):
             with self.assertRaises(RuntimeError):
                 await self.send(app, "/model")
         await self.send(app, "/m 2")
+        self.assertEqual(self.launches[-1][-1], "other")
+        with patch.object(app.sender, "send_text", side_effect=RuntimeError("delivery failed")):
+            with self.assertRaises(RuntimeError):
+                await self.send(app, "/model")
+        self.assertIn("重新发 /model", await self.send(app, "/m 2"))
         self.assertEqual(self.launches[-1][-1], "other")
         await self.send(app, "/m 2", OTHER)
         self.assertEqual(self.launches[-1][-1], "latest")

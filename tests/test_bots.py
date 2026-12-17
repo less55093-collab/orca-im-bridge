@@ -296,16 +296,24 @@ class BotTests(unittest.IsolatedAsyncioTestCase):
         app = self.apps[1]
         await self.send(app, "/b")
         r.add("Bravo", "c")
+        # A failed lookup doesn't put a different menu on the phone.
+        r.fail = ("bot", "list")
+        self.assertIn("无法确认", await self.send(app, "/bot"))
+        r.fail = None
+        await self.send(app, "/b 2 correct")
+        self.assertEqual(r.sent()[-1][0], r.trees[1]["path"])
         with (
             patch.object(app.sender, "send_text", side_effect=RuntimeError("private-error")),
             self.assertRaises(RuntimeError),
         ):
             await app.bots.handle(InboundQQMessage(PEER, "id", "/bot"), app._send_notice)
-        await self.send(app, "/b 2 correct")
-        self.assertEqual(r.sent()[-1][0], r.trees[1]["path"])
+        # Once send was invoked its failure cannot prove nothing was visible.
+        self.assertIn("请先发", await self.send(app, "/b 2 uncertain"))
+        self.assertEqual(len(r.sent()), 1)
+        self.assertIn("3. 工作 助手", await self.send(app, "/bot"))
         self.assertIn("请先发", await self.send(self.apps[0], "/b 2"))
         r.rows[1]["id"] = "replacement"
-        for text in ("/bot 工作 助手 secret", "/b 2 secret", "/b 0", "/b " + "2" * 5000):
+        for text in ("/bot 工作 助手 secret", "/b 3 secret", "/b 0", "/b " + "2" * 5000):
             await self.send(app, text)
         with patch.object(bots, "MENU_TTL", 0):
             self.assertIn("请先发", await self.send(app, "/bot 1"))

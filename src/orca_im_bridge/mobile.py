@@ -8,6 +8,7 @@ import time
 from dataclasses import dataclass, replace
 
 from .config import ModelSpec, deadline, resolve
+from .delivery import deliver_menu
 from .orca import ORCA_MISSING_AGENT_CODES, _orca_error_code
 
 WELCOME = """✅ 已成功接入 Orca Bot，可直接发图片或文件
@@ -264,6 +265,7 @@ class ModelMenu:
         self.presets, self.lookup = presets, lookup
         self.shown = {}
         self.locks = {}
+        self.incomplete = set()
 
     async def _read(self, peer):
         active = self.bridge.store.get_active_spec(peer)
@@ -279,8 +281,11 @@ class ModelMenu:
     async def show(self, peer, send):
         async with self.locks.setdefault(peer, asyncio.Lock()):
             menu = await self._read(peer)
-            await send(peer, menu.text)
+            self.incomplete.add(peer)
+            self.shown.pop(peer, None)
+            await deliver_menu(send, peer, menu.text)
             self.shown[peer] = (time.monotonic(), menu)
+            self.incomplete.discard(peer)
 
     async def select(self, peer, token, send, *, force_new=False):
         if not token.isdecimal() or (peer not in self.shown and token in self.lookup):
@@ -289,6 +294,9 @@ class ModelMenu:
                 await send(peer, "未识别的模型，请发 /model 查看列表，或用 agent:model[:effort]。")
             return spec
         async with self.locks.setdefault(peer, asyncio.Lock()):
+            if peer in self.incomplete:
+                await send(peer, "模型列表未完整送达，请重新发 /model 后再选。")
+                return None
             if peer in self.shown:
                 when, menu = self.shown[peer]
                 if time.monotonic() - when >= MENU_TTL:

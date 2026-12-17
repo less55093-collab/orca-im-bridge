@@ -207,6 +207,7 @@ class InboundQQMessage:
     media_paths: tuple[str, ...] = ()
     media_types: tuple[str, ...] = ()
     pinned: tuple | None = None
+    arrival: object | None = dataclasses.field(default=None, repr=False, compare=False)
 
 
 @dataclasses.dataclass
@@ -372,7 +373,7 @@ class QQBot:
         self._reply: dict[str, PassiveReply] = {}
         self._seen: dict[tuple[str, str], float] = {}
         self.inbound_gate = None
-        self._events: asyncio.Queue[tuple[str, str, dict, tuple | None]] = asyncio.Queue(maxsize=128)
+        self._events: asyncio.Queue[tuple[str, str, dict, object | None]] = asyncio.Queue(maxsize=128)
         self._runner: asyncio.Task | None = None
         self._consumer: asyncio.Task | None = None
         self._session_id = ""
@@ -798,6 +799,8 @@ class QQBot:
         text = data.get("content")
         text = text if isinstance(text, str) else ""
         if self.inbound_gate:
+            if stamp is None:
+                stamp = self.inbound_gate.arrival(peer)
             attached = raw is not None and raw != []
             if reason := self.inbound_gate.refusal(peer, text, attached, stamp):
                 await self.send_text(peer, reason)
@@ -822,7 +825,9 @@ class QQBot:
         if failures:
             text = f"{text}\n\n[有 {failures} 个 QQ 附件未能下载]".strip()
         if text.strip() or paths:
-            await self.on_message(InboundQQMessage(peer, msg_id, text, tuple(paths), tuple(types)))
+            await self.on_message(
+                InboundQQMessage(peer, msg_id, text, tuple(paths), tuple(types), arrival=stamp)
+            )
 
     async def _download(self, item: object) -> Path:
         if not isinstance(item, dict):

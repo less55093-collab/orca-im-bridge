@@ -105,6 +105,7 @@ class InboundWeixinMessage:
     media_types: List[str]
     timestamp: float
     pinned: tuple | None = None
+    arrival: object | None = dataclasses.field(default=None, repr=False, compare=False)
 
 
 def safe_id(value: Optional[str], keep: int = 10) -> str:
@@ -1040,6 +1041,8 @@ class WeixinILinkClient:
                 logger.warning("Blocked unauthorized DM from %s", safe_id(sender_id))
                 return
 
+            if self.inbound_gate and stamp is None:
+                stamp = self.inbound_gate.arrival(chat_id)
             item_list = message.get("item_list") or []
             scope = (self.account_id, chat_id)
             ids, raw = _inbound_text_record(message, item_list)
@@ -1127,6 +1130,7 @@ class WeixinILinkClient:
                 media_paths=media_paths,
                 media_types=media_types,
                 timestamp=time.time(),
+                arrival=stamp,
             )
             logger.info(
                 "Inbound Weixin %s from=%s text_len=%d media=%d",

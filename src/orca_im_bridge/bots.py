@@ -14,11 +14,13 @@ from dataclasses import dataclass, replace
 from pathlib import Path
 
 from .config import ModelSpec, model_map, resolve
+from .delivery import deliver_menu
 from .discovery import local_host
 from .mobile import MENU_TTL, ModelMenu
 from .orca import ORCA_MISSING_AGENT_CODES, _orca_error_code
 
 UNAVAILABLE = "无法确认本机 Bot，请发 /bot 刷新后重试。"
+PENDING = "上一轮尚未确认结束。请稍后重试，或用 /new 另开会话后再切换。"
 BUSY = "还有消息或指令正在处理，请等回复完成后再切换 Bot。"
 SWITCHING = "正在切换 Bot，这条消息未发送，请确认当前 Bot 后重发。"
 
@@ -58,7 +60,7 @@ def home(default):
 
 def name(default):
     bot = current.get()
-    return bot.name if bot else default
+    return display_name(bot.name if bot else default)
 
 
 def worktree(default):
@@ -91,8 +93,22 @@ def _local(row):
 
 
 def _valid_name(value):
-    # Display only. CLI lookup uses a validated ID, never this label.
-    return value == value.strip() and 0 < len(value) <= 96 and value.isprintable() and "←" not in value
+    # Preserve legal names (including ZWJ and wide spaces) for identity.
+    return (
+        0 < len(value) <= 96
+        and bool(value.strip())
+        and not any(unicodedata.category(c) in {"Cc", "Cs", "Zl", "Zp"} for c in value)
+    )
+
+
+def display_name(value):
+    # Escape the current marker, invisible controls and the escape character
+    # itself. A literal "\u2190" must look different from an arrow.
+    return "".join(c if c.isprintable() and c not in "\\←" else f"\\u{ord(c):04X}" for c in value)
+
+
+def _name_matches(bot, label):
+    return label.casefold() in {bot.name.casefold(), display_name(bot.name).casefold()}
 
 
 def _counts(rows, field):
@@ -122,7 +138,7 @@ class Catalog:
             raise TypeError(UNAVAILABLE)
         rows = [r for r in rows if local_host(r)]
         trees = [t for t in trees if local_host(t)]
-        names = Counter(_key(row["name"]) for row in rows)
+        names = Counter(row["name"].casefold() for row in rows)
         ids = _counts(rows, "id")
         homes = [t for t in trees if t.get("botHome") is True and _local(t)]
         by_name = _counts(homes, "bot")
@@ -135,7 +151,7 @@ class Catalog:
                 not _local(row)
                 or row.get("paused", False) is not False
                 or not _valid_name(label)
-                or names[_key(label)] != 1
+                or names[label.casefold()] != 1
                 or ids[identity] != 1
                 or not isinstance(identity, str)
                 or not re.fullmatch(r"[\w][\w.-]{0,199}", identity)
@@ -157,12 +173,13 @@ class Catalog:
             ):
                 continue
             choices.append(Bot(identity, label, agent, wid, path))
-        return cls(tuple(sorted(choices, key=lambda b: _key(b.name))), frozenset(names))
+        aliases = frozenset(_key(label) for r in rows for label in (r["name"], display_name(r["name"])))
+        return cls(tuple(sorted(choices, key=lambda b: (_key(b.name), b.name))), aliases)
 
     def render(self, active):
         lines = ["本机 Bot"]
         for index, bot in enumerate(self.choices, 1):
-            lines.append(f"{index}. {bot.name}" + (" ← 当前" if bot == active else ""))
+            lines.append(f"{index}. {display_name(bot.name)}" + (" ← 当前" if bot == active else ""))
         if not active:
             lines.append("当前 Bot 暂不可用")
         if self.choices:
@@ -195,13 +212,12 @@ class Catalog:
             label, closed, tail = text[1:].partition(end)
             if not closed or (tail and not tail[0].isspace()):
                 raise ValueError(invalid)
-            key = _key(label)
         else:
             # Match complete words only. A paused "Dev Ops" must never become
             # a prompt beginning "Ops" for a different Bot called "Dev".
             names = self.names | (shown[1].names if shown else frozenset())
             candidates = [
-                (_key(text[:i]), text[i:])
+                (text[:i], text[i:])
                 for i in range(1, min(96, len(text)) + 1)
                 if not text[i - 1].isspace()
                 and (i == len(text) or text[i].isspace())
@@ -209,11 +225,12 @@ class Catalog:
             ]
             if len(candidates) != 1:
                 raise ValueError(invalid)
-            key, tail = candidates[0]
-        bot = next((b for b in self.choices if _key(b.name) == key), None)
-        if not bot:
+            label, tail = candidates[0]
+        matches = [b for b in self.choices if _name_matches(b, label)]
+        if len(matches) != 1:
             raise ValueError(invalid)
-        if shown and any(_key(b.name) == key and b != bot for b in shown[1].choices):
+        bot = matches[0]
+        if shown and any(_name_matches(b, label) and b != bot for b in shown[1].choices):
             raise ValueError("Bot 身份已变化，请重新发 /bot 确认。")
         return bot, tail.strip()
 
@@ -337,6 +354,50 @@ class BotSessions:
             }
         self.save()
 
+    @staticmethod
+    def bind(state, key, sid):
+        # /new explicitly detaches the old chat. Never cancel its remote work.
+        previous = state["sessions"].get(key)
+        state["sessions"][key] = sid
+        if previous and previous not in state["sessions"].values():
+            state.get("pending_operations", {}).pop(previous, None)
+
+    def journal_send(self, turn):
+        # Write before spawning the RPC. A lost receipt or process exit leaves
+        # only opaque identifiers, never the question or attachment paths.
+        if turn.bot is None:
+            return
+        state = self.peer(turn.peer_id)
+        records = state.setdefault("pending_operations", {})
+        if turn.store_sid in records:
+            raise RouteError(PENDING)
+        records[turn.store_sid] = {
+            "bot_id": turn.bot.id,
+            "worktree": turn.bot.worktree,
+            "native_sid": turn.native_sid,
+            "operation_id": turn.operation_id,
+            "marker": turn.marker,
+        }
+        try:
+            self.save()
+        except BaseException:
+            del records[turn.store_sid]
+            raise
+
+    def forget_send(self, turn):
+        if turn.bot is None:
+            return
+        records = self.peer(turn.peer_id).get("pending_operations", {})
+        item = records.get(turn.store_sid)
+        if not item or item["operation_id"] != turn.operation_id or item["bot_id"] != turn.bot.id:
+            return
+        del records[turn.store_sid]
+        try:
+            self.save()
+        except BaseException:
+            records[turn.store_sid] = item
+            raise
+
     def stage(self, peer, target, catalog):
         """Prepare a detached record. No observable change during Orca calls."""
 
@@ -421,9 +482,7 @@ async def owns(cli, sid, *, check_missing=False):
     data = result["result"]
     if result.get("ok") is not True or data.get("truncated") or data.get("botId", bot.id) != bot.id:
         raise ValueError(UNAVAILABLE)
-    owner = data.get("bot")
-    if isinstance(owner, dict) and owner.get("id", bot.id) != bot.id:
-        raise RouteError(UNAVAILABLE)
+    verify_places(data)
     rows = [row for row in data["chats"] if row.get("id") == sid]
     if not rows and check_missing:
         # A confirmed deletion permits a fresh chat. A live global session
@@ -449,6 +508,12 @@ def verify_places(target):
     if not bot:
         return
     for row in [target, *(target.get("places") or [])]:
+        owner = row.get("bot")
+        if isinstance(owner, dict):
+            if owner.get("id", bot.id) != bot.id or owner.get("name", bot.name) != bot.name:
+                raise RouteError(UNAVAILABLE)
+        elif owner is not None and owner != bot.name:
+            raise RouteError(UNAVAILABLE)
         if (
             row.get("worktreeId", bot.worktree) != bot.worktree
             or row.get("botId", bot.id) != bot.id
@@ -456,6 +521,18 @@ def verify_places(target):
             or row.get("server") is not None
         ):
             raise RouteError(UNAVAILABLE)
+
+
+def read_entries(response, sid):
+    data = response.get("result") or {}
+    if (
+        response.get("ok") is False
+        or data.get("orcaSessionId", sid) != sid
+        or data.get("sessionId", sid) != sid
+    ):
+        raise RouteError(UNAVAILABLE)
+    verify_places(data)
+    return str(data.get("state") or "unknown"), list(data.get("entries") or [])
 
 
 def title_name(default):
@@ -466,6 +543,19 @@ def title_name(default):
 def command(text):
     parts = (text or "").split(None, 1)
     return parts[0].lower() if parts else ""
+
+
+@dataclass(frozen=True)
+class Arrival:
+    generation: int
+    changing: bool
+    unconfirmed: bool
+    can_reselect: bool
+    # Every completed send creates a fresh immutable tuple. Object identity
+    # distinguishes even identical refreshes and binds the exact choices.
+    bot_menu: tuple[float, Catalog] | None
+    model_menu: tuple | None
+    model_incomplete: bool
 
 
 class BotMenu:
@@ -549,33 +639,55 @@ class BotMenu:
         scoped = {"/model", "/models", "/m", "/new", "/reset", "/status", "/clear", "/compact"}
         if cmd in scoped and not event.media_paths:
             async with self.control(event.chat_id, verify_chat=cmd in {"/clear", "/compact", "/status"}):
+                if reason := self.menu_refusal(
+                    event.chat_id, event.text, event.arrival or self.arrival(event.chat_id)
+                ):
+                    raise RouteError(reason)
                 return await self.bridge._try_handle_slash_command(event)
         return await self.bridge._try_handle_slash_command(event)
 
     def arrival(self, peer):
         """Capture at the gateway, before its ordered delivery queue or any await."""
-        return (
+        models = self.menus.get(peer)
+        return Arrival(
             self.generation[peer],
             peer in self.changing,
             bool(self.store.routes.get(peer, {}).get("unconfirmed")),
             peer in self.reselect,
+            None if peer in self.listing else self.shown.get(peer),
+            models.shown.get(peer) if models else None,
+            bool(models and peer in models.incomplete),
         )
+
+    def menu_refusal(self, peer, text, stamp):
+        parts = (text or "").split(None, 2)
+        if len(parts) < 2 or not parts[1].isdecimal():
+            return ""
+        cmd = parts[0].lower()
+        if cmd in {"/bot", "/b"}:
+            if not stamp.bot_menu or peer in self.listing or stamp.bot_menu is not self.shown.get(peer):
+                return "请先发 /bot 查看完整列表，确认新序号后重发。"
+        elif cmd in {"/m", "/model", "/models", "/new", "/reset"}:
+            now = self.arrival(peer)
+            if stamp.model_incomplete or now.model_incomplete or stamp.model_menu is not now.model_menu:
+                return "模型列表已变化或未完整送达，请重新发 /model 后再选。"
+        return ""
 
     def refusal(self, peer, text, attached, stamp=None):
         # A switch attempt invalidates any following, already buffered events,
         # including on failure. A later menu cannot authorize earlier events.
-        epoch, changing, unconfirmed, can_reselect = stamp or self.arrival(peer)
-        if changing or peer in self.changing or epoch != self.generation[peer]:
+        stamp = stamp or self.arrival(peer)
+        if stamp.changing or peer in self.changing or stamp.generation != self.generation[peer]:
             return SWITCHING
         if attached and command(text) in {"/bot", "/b"}:
             return "切换 Bot 请单独发文字，附件未转发。"
         recovery = not attached and (
             (text or "").strip().lower() in {"/bot", "/b", "/help", "/start"}
-            or (can_reselect and command(text) in {"/bot", "/b"})
+            or (stamp.can_reselect and command(text) in {"/bot", "/b"})
         )
-        if not recovery and (unconfirmed or self.store.routes.get(peer, {}).get("unconfirmed")):
+        if not recovery and (stamp.unconfirmed or self.store.routes.get(peer, {}).get("unconfirmed")):
             return UNAVAILABLE
-        return ""
+        return self.menu_refusal(peer, text, stamp) if not attached else ""
 
     async def receive(self, event, send):
         """Reserve slash commands before scheduling them. A switch is a barrier
@@ -583,7 +695,9 @@ class BotMenu:
         """
         peer = event.chat_id
         cmd = command(event.text)
-        if reason := self.refusal(peer, event.text, bool(event.media_paths)):
+        if event.arrival is None:
+            event = replace(event, arrival=self.arrival(peer))
+        if reason := self.refusal(peer, event.text, bool(event.media_paths), event.arrival):
             await send(peer, reason)
         elif cmd in {"/bot", "/b"}:
             await self.bridge._handle_message(event)
@@ -620,7 +734,9 @@ class BotMenu:
                     yield None
                     return
                 native = await app._resolve_native_session(sid)
-                if lane(peer, native, current.get()) in app._pending_orca:
+                if lane(peer, native, current.get()) in app._pending_orca or not await self.recovered(
+                    peer, current.get(), sid
+                ):
                     yield None
                     return
                 yield state, model, sid, native
@@ -638,6 +754,11 @@ class BotMenu:
         # first prompt, even when it was merged with ordinary messages.
         pin = next((event.pinned for event in batch if getattr(event, "pinned", None)), None)
         if pin is None:
+            if current.get():
+                model = self.store.get_active_spec(peer).key
+                sid = self.store.peer(peer)["sessions"].get(model)
+                if sid and not await self.recovered(peer, current.get(), sid):
+                    raise RouteError(PENDING)
             return await self.bridge.ensure_peer_session(peer)
         spec = self.store.get_active_spec(peer)
         sid = self.store.peer(peer)["sessions"].get(spec.key)
@@ -657,7 +778,42 @@ class BotMenu:
         ):
             raise RouteError(UNAVAILABLE)
 
-    async def ready_to_leave(self, peer):
+    async def settled(self, turn):
+        await self.check_turn(turn)
+        page = await self.bridge._context_journal_page(turn.native_sid, limit=60)
+        if any(row.get("messageId") == turn.operation_id for row in page.get("queuedMessages") or []):
+            return False
+        record = await self.bridge._pending_record(turn, page)
+        return record.get("state") in {"completed", "interrupted"}
+
+    async def recovered(self, peer, bot, sid=None):
+        """Reconcile interrupted processes by observation only, never Stop or replay."""
+        if peer not in self.store.data["peers"]:
+            return True
+        state = self.store.peer(peer)
+        for logical, row in list(state.get("pending_operations", {}).items()):
+            if sid and logical != sid:
+                continue
+            if not bot or row["bot_id"] != bot.id or row["worktree"] != bot.worktree:
+                return False
+            if lane(peer, row["native_sid"], bot) in self.bridge._pending_orca:
+                # Live turns retain the normal interrupt/receipt barrier.
+                continue
+            turn = self.bridge.turn_type(
+                peer_id=peer,
+                bot=bot,
+                store_sid=logical,
+                native_sid=row["native_sid"],
+                operation_id=row["operation_id"],
+                marker=row["marker"],
+            )
+            with use(bot):
+                if not await self.settled(turn):
+                    return False
+            self.store.forget_send(turn)
+        return True
+
+    async def ready_to_leave(self, peer, catalog):
         # A send receipt may mean "queued". Merely switching Bots is never
         # permission to withdraw a message or cancel work on another pane.
         app = self.bridge
@@ -667,15 +823,10 @@ class BotMenu:
             if turn.cancel_params or not turn.dispatch or not turn.dispatch.done():
                 return False
             with use(turn.bot):
-                await self.check_turn(turn)
-                page = await app._context_journal_page(turn.native_sid, limit=60)
-                if any(row.get("messageId") == turn.operation_id for row in page.get("queuedMessages") or []):
-                    return False
-                record = await app._pending_record(turn, page)
-                if record.get("state") not in {"completed", "interrupted"}:
+                if not await self.settled(turn):
                     return False
             app._clear_pending_turn(key, turn)
-        return True
+        return await self.recovered(peer, self.store.active(peer, catalog))
 
     async def handle(self, event, send):
         peer = event.chat_id
@@ -696,7 +847,10 @@ class BotMenu:
                 except (OSError, RuntimeError, ValueError, KeyError, TypeError, AttributeError):
                     await send(peer, UNAVAILABLE)
                     return
-                await send(peer, menu)
+                # A timeout/cancellation can still leave visible chunks. Once
+                # transmission begins neither the old nor new numbers are safe.
+                self.shown.pop(peer, None)
+                await deliver_menu(send, peer, menu)
                 self.shown[peer] = (time.monotonic(), catalog)
                 if active:
                     self.store.confirmed(peer)
@@ -709,6 +863,10 @@ class BotMenu:
                 self.listing.discard(peer)
             return
 
+        stamp = event.arrival or self.arrival(peer)
+        if reason := self.menu_refusal(peer, event.text, stamp):
+            await send(peer, reason)
+            return
         app = self.bridge
         self.generation[peer] += 1
         self.reselect.discard(peer)
@@ -737,16 +895,16 @@ class BotMenu:
                     await send(peer, UNAVAILABLE)
                     return
                 try:
-                    target, prompt = catalog.select(args[1], self.shown.get(peer))
+                    target, prompt = catalog.select(args[1], stamp.bot_menu)
                 except ValueError as error:
                     await send(peer, str(error))
                     return
                 try:
-                    ready = await self.ready_to_leave(peer)
+                    ready = await self.ready_to_leave(peer, catalog)
                 except (OSError, RuntimeError, ValueError, KeyError, TypeError, AttributeError):
                     ready = False
                 if not ready:
-                    await send(peer, "上一轮尚未确认结束。请稍后重试，或用 /new 另开会话后再切换。")
+                    await send(peer, PENDING)
                     return
                 changed = target != self.store.active(peer, catalog)
                 try:
@@ -758,7 +916,7 @@ class BotMenu:
                             sid = await app._create_session(spec)
                             if spec.key == "default" and target.id != route["original"]:
                                 route["others"][target.id]["agent"] = spec.agent
-                            state["sessions"][spec.key] = sid
+                            self.store.bind(state, spec.key, sid)
                             state["pending_handoff_from"] = None
                     # Launch and rename can be slow. Revalidate the exact same
                     # Bot before committing, even for a switch without text.
@@ -780,7 +938,7 @@ class BotMenu:
                     self.needs_model_menu.add(peer)
                     app._reset_bot_cache(peer)
                 verb = "已切换到" if changed else "当前已是"
-                await send(peer, f"{verb} {target.name} · {spec.label}（{spec.agent}）")
+                await send(peer, f"{verb} {display_name(target.name)} · {spec.label}（{spec.agent}）")
                 self.store.confirmed(peer)
                 if prompt:
                     first = replace(event, text=prompt, pinned=(target, spec.key, sid))

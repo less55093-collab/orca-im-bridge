@@ -169,6 +169,8 @@ def _strip_no_reply_suffix(text: str) -> str:
 
 
 class OrcaWeixinBridge:
+    turn_type = WeixinTurn
+
     def __init__(self, config: Dict[str, Any]):
         self.config = config
         self.account_id = str(config["account_id"]).strip()
@@ -347,8 +349,7 @@ class OrcaWeixinBridge:
         self, session_id: str, limit: int = 40
     ) -> Tuple[str, List[Dict[str, Any]]]:
         resp = await run_orca_json("agent", "read", f"orca_session_id:{session_id}", "--limit", str(limit))
-        res = resp.get("result") or {}
-        return str(res.get("state") or "unknown"), list(res.get("entries") or [])
+        return bots.read_entries(resp, session_id)
 
     async def _read_session_state_and_last_assistant(self, session_id: str) -> Tuple[str, str]:
         state, entries = await self._read_session_entries(session_id, limit=20)
@@ -425,7 +426,7 @@ class OrcaWeixinBridge:
         spec = self.store.launch_spec(spec)
         new_sid = await self._create_session(spec)
         self.store.record_default(peer_id, spec)
-        p["sessions"][spec.key] = new_sid
+        self.store.bind(p, spec.key, new_sid)
         p["last_seen_assistant_hash"][new_sid] = ""
         self.store.save()
         return new_sid, spec, True
@@ -554,6 +555,8 @@ class OrcaWeixinBridge:
                     return {"ok": False, "error": busy_message}
                 # The pane address names the current conversation, including successors of old clears.
                 native_sid = self._native_session_id(sid, target)
+                if not await self.bots.recovered(peer_id, bots.current.get(), sid):
+                    return {"ok": False, "error": bots.PENDING}
                 if bots.lane(peer_id, native_sid, bots.current.get()) in self._pending_orca:
                     return {
                         "ok": False,
@@ -769,7 +772,7 @@ class OrcaWeixinBridge:
                 spec = self.store.launch_spec(spec)
                 sid = await self._create_session(spec)
                 self.store.record_default(peer_id, spec)
-                peer["sessions"][spec.key] = sid
+                self.store.bind(peer, spec.key, sid)
                 peer["last_seen_assistant_hash"][sid] = ""
             if force_new:
                 peer["pending_handoff_from"] = None
@@ -973,6 +976,7 @@ class OrcaWeixinBridge:
 
     def _clear_pending_turn(self, key: bots.Lane, turn: WeixinTurn) -> None:
         if self._pending_orca.get(key) is turn:
+            self.store.forget_send(turn)
             del self._pending_orca[key]
 
     async def _execute_turn_batch(
@@ -1031,6 +1035,7 @@ class OrcaWeixinBridge:
                 },
             )
             turn.operation_id = params["envelope"]["clientOperationId"]
+            self.store.journal_send(turn)
             turn.dispatch = asyncio.create_task(
                 run_orca_native_json("agentSession.send", params, timeout=45.0),
                 name="weixin-native-send",
@@ -1073,7 +1078,9 @@ class OrcaWeixinBridge:
             logger.error("Weixin turn failed for %s (%s)", safe_id(peer_id), type(exc).__name__)
             if not turn.superseded:
                 with contextlib.suppress(Exception):
-                    await self.wx.send_text(peer_id, "⚠️ 本轮处理失败，请在 Orca 查看会话。")
+                    await self.wx.send_text(
+                        peer_id, str(exc) if isinstance(exc, bots.RouteError) else "⚠️ 本轮处理失败，请在 Orca 查看会话。"
+                    )
         finally:
             turn.stopping = True
             try:

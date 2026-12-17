@@ -15,6 +15,14 @@ async def deliver(key, send, *args, **kwargs):
         item.reset(token)
 
 
+async def deliver_menu(send, peer, text):
+    # Each refresh must start at chunk one, even when a previous attempt at
+    # the exact same text failed halfway through. Ordinary reply retries resume.
+    ids = await deliver(object(), send, peer, text)
+    if not isinstance(ids, list) or not ids or not all(isinstance(i, str) and i.strip() for i in ids):
+        raise RuntimeError("Menu delivery not confirmed")
+
+
 class Progress:
     def __init__(self):
         self.pending = OrderedDict()
