@@ -1,0 +1,305 @@
+"""Shared phone commands. Catalog reads never launch or change a bridge chat."""
+
+from __future__ import annotations
+
+import asyncio
+import re
+import time
+from dataclasses import dataclass, replace
+
+from .config import ModelSpec, deadline, resolve
+from .orca import ORCA_MISSING_AGENT_CODES, _orca_error_code
+
+WELCOME = """✅ 已成功接入 Orca Bot，可直接发图片或文件
+/model 看模型，/m 2 切到第 2 个
+/new 开新对话，/compact 压缩上下文
+/clear 清空上下文，/status 看状态
+随时发 /help 查看完整指令"""
+
+HELP = """可以直接发消息、图片或文件。
+/model 或 /m 按智能体查看模型
+/model 序号 或 /model 名称 切换，后面可接问题
+例如 /m 2 帮我总结一下
+/model agent:model[:effort] 按完整标识切换
+/new [序号或名称] [首句] 开新对话
+/compact [说明] 压缩上下文，部分智能体支持附加说明
+/clear 清空上下文，保留模型和会话 ID
+/status 看会话状态
+/help 再看这些指令"""
+
+MENU_TTL = 600
+PER_AGENT = 4
+MAX_CHOICES = 12
+MAX_PROBES = 4
+CATALOG_TIMEOUT = 8
+
+
+def _id(value):
+    # A menu entry must round-trip through the same grammar as a typed model.
+    return value if isinstance(value, str) and re.fullmatch(r"[\w][\w./+-]{0,199}", value) else ""
+
+
+def _label(value, fallback):
+    def clean(text):
+        return " ".join(re.sub(r"[#*`~|\[\]<>]|←\s*当前", "", text).split())
+
+    value = clean(value if isinstance(value, str) else "") or clean(fallback)
+    return value if len(value) <= 36 else value[:35] + "…"
+
+
+def _title(spec, row):
+    name = _label(row.get("label"), spec.model or "默认模型")
+    effort = spec.effort
+    if effort:
+        level = "XHigh" if effort.casefold() == "xhigh" else _label(effort, "")[:12].capitalize()
+        name += f" ({level})"
+    return name
+
+
+@dataclass(frozen=True)
+class Menu:
+    text: str
+    choices: tuple[ModelSpec, ...]
+    # The current chat may be keyed by an alias or unnamed agent default.
+    current: ModelSpec
+    sid: str
+    current_number: int | None
+
+
+async def _current(bridge, cli, native, active, sid):
+    if sid:
+        try:
+            async with deadline(9):
+                show = await cli("agent", "show", f"orca_session_id:{sid}", timeout=5)
+                target = show["result"]
+                native_id = bridge._native_session_id(sid, target)
+                options = await native("agentSession.options", {"sessionId": native_id}, timeout=5)
+                current = options["current"]
+                model = _id(current.get("model"))
+                if model:
+                    place = (target.get("places") or [{}])[0]
+                    agent = _id(place.get("agent")) or active.agent
+                    return replace(active, agent=agent, model=model, effort=_id(current.get("effort")) or None)
+        except Exception:
+            # Unknown session state must not prevent switching away from it.
+            pass
+    return active
+
+
+async def _catalog(cli, worktree, active):
+    scope = ("--worktree", worktree) if worktree else ()
+    try:
+        response = await cli("agent", "installed", *scope, timeout=5)
+        agents = response["result"]["agents"]
+        if response.get("ok") is not True or not isinstance(agents, list):
+            return None, False
+    except Exception:
+        return None, False
+
+    installed = {}
+    for row in agents:
+        if not isinstance(row, dict) or not (agent := _id(row.get("id"))):
+            continue
+        if any(row.get(k) is False for k in ("installed", "enabled", "available")):
+            continue
+        installed[agent] = _label(row.get("name"), agent)
+    order = sorted(installed, key=lambda a: (a != active.agent, installed[a].casefold(), a))
+    slots = asyncio.Semaphore(MAX_PROBES)
+
+    async def models(agent):
+        async with slots:
+            try:
+                response = await cli(
+                    "agent", "models", "--agent", agent, *scope,
+                    timeout=CATALOG_TIMEOUT, allow_error_json=True,
+                )
+                code = _orca_error_code(response)
+                if code in ORCA_MISSING_AGENT_CODES or code in {
+                    "agent_disabled", "agent_unavailable", "agent_not_installed", "not_authenticated",
+                }:
+                    return None
+                if code == "capability_unsupported":
+                    return None, False  # Launchable, but only without --model.
+                result = response["result"]
+                rows = result["models"]
+                if (
+                    response.get("ok") is True
+                    and result.get("agent", agent) == agent
+                    and isinstance(rows, list)
+                ):
+                    valid = [
+                        row for row in rows
+                        if isinstance(row, dict) and _id(row.get("id"))
+                        and row.get("available") is not False and row.get("enabled") is not False
+                    ]
+                    return valid, not valid
+            except Exception:
+                pass
+            return [], True
+
+    selected = order[:MAX_CHOICES]
+    tasks = [asyncio.create_task(models(agent)) for agent in selected]
+    try:
+        if tasks:
+            await asyncio.wait(tasks, timeout=CATALOG_TIMEOUT)
+    finally:
+        for task in tasks:
+            if not task.done():
+                task.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
+
+    catalog = {}
+    for agent, task in zip(selected, tasks):
+        result = ([], True) if task.cancelled() else task.result()
+        if result is not None:
+            catalog[agent] = (installed[agent], *result)
+    return catalog, len(order) > MAX_CHOICES
+
+
+def _selection(agent, model, effort, presets):
+    for spec in presets:
+        if (spec.agent, spec.model, spec.effort) == (agent, model, effort):
+            return spec
+    # A trailing colon is reserved for agent-only options without a preset.
+    # SessionStore persists these as custom specs, with no --model argument.
+    key = f"{agent}:{model}" + (f":{effort}" if effort else "")
+    return ModelSpec(key, agent, model, effort, model or f"{agent} 默认模型")
+
+
+def _group(agent, rows, current, presets):
+    if rows is None:
+        # Even when options reports the running model, launch only by agent.
+        return [(_selection(agent, "", None, presets), "默认模型")]
+
+    # Preserve provider order within each priority. Alias IDs can point to
+    # the same resolved model, e.g. a moving alias and a fixed release.
+    default = next((r for r in rows if r.get("isDefault") is True), {})
+    entries = {}
+
+    def add(row, model, effort=None):
+        identity = _id(row.get("resolvedModel")) or model
+        if identity not in entries:
+            # Pin any advertised launch default to the effort in this menu.
+            level = effort or _id(row.get("defaultEffort")) or None
+            spec = _selection(agent, model, level, presets)
+            entries[identity] = (spec, _title(spec, row))
+
+    if agent == current.agent:
+        row = next((r for r in rows if current.model in (r["id"], r.get("resolvedModel"))), {})
+        if not current.model:
+            row = default
+        model = current.model or row.get("id", "")
+        add(row, model, current.effort)
+    if default:
+        add(default, default["id"])
+    for row in rows:
+        add(row, row["id"])
+        if len(entries) > PER_AGENT:  # One extra entry signals truncation.
+            break
+    if not entries:
+        add({}, "")
+    return list(entries.values())
+
+
+def render(active, sid, current, catalog, truncated, presets):
+    partial = catalog is None
+    if catalog is None:
+        catalog = {current.agent: (_label(current.agent, "当前智能体"), [], True)}
+    title = _title(current, {})
+    name = _label(current.agent, "当前智能体")
+    groups = {}
+    for agent, (label, rows, failed) in catalog.items():
+        entries = _group(agent, rows, current, presets)
+        if agent == current.agent:
+            name = label
+            if rows is not None:
+                title = entries[0][1]
+        groups[agent] = entries
+        partial |= failed
+    header = f"当前会话：{name} · {title}"
+    if not sid:
+        header += "（尚未创建）"
+    elif current is active:
+        header += "（按配置显示）"
+    lines = [header]
+    choices = []
+    current_number = None
+    # Reserve space for every group before giving an agent more rows.
+    remaining = MAX_CHOICES
+    for index, (agent, entries) in enumerate(groups.items()):
+        limit = min(PER_AGENT, remaining // (len(groups) - index))
+        truncated |= len(entries) > limit
+        lines.extend(("", f"【{catalog[agent][0]}】"))
+        for offset, (spec, title) in enumerate(entries[:limit]):
+            choices.append(spec)
+            marker = ""
+            if not offset and agent == current.agent:
+                current_number = len(choices)
+                marker = " ← 当前"
+            lines.append(f"{len(choices)}. {title}{marker}")
+            remaining -= 1
+    lines.append("")
+    if partial:
+        lines.append("部分目录暂不可用，仅列当前或已检测到的选项。")
+    if not choices:
+        lines.append("未检测到可用智能体，请在 Orca 检查设置。")
+    else:
+        lines.append("发 /model 序号 或 /model 名称 切换，可接问题（如 /m 1）")
+    lines.append(("仅列精选，" if truncated else "") + "可用 /model agent:model[:effort] 直切")
+    return Menu("\n".join(lines), tuple(choices), active, sid, current_number)
+
+
+class ModelMenu:
+    """One instance per channel. Only a delivered menu replaces its peer's numbers."""
+
+    def __init__(self, bridge, cli, native, worktree, presets, lookup):
+        self.bridge = bridge
+        self.cli, self.native = cli, native
+        self.worktree = worktree
+        self.presets, self.lookup = presets, lookup
+        self.shown = {}
+        self.locks = {}
+
+    async def _read(self, peer):
+        active = self.bridge.store.get_active_spec(peer)
+        sid = self.bridge.store.peer(peer)["sessions"].get(active.key, "")
+        current, (catalog, truncated) = await asyncio.gather(
+            _current(self.bridge, self.cli, self.native, active, sid),
+            _catalog(self.cli, self.worktree, active),
+        )
+        return render(active, sid, current, catalog, truncated, self.presets)
+
+    async def show(self, peer, send):
+        async with self.locks.setdefault(peer, asyncio.Lock()):
+            menu = await self._read(peer)
+            await send(peer, menu.text)
+            self.shown[peer] = (time.monotonic(), menu)
+
+    async def select(self, peer, token, send, *, force_new=False):
+        if not token.isdecimal() or (peer not in self.shown and token in self.lookup):
+            spec = resolve(token, self.lookup)
+            if not spec:
+                await send(peer, "未识别的模型，请发 /model 查看列表，或用 agent:model[:effort]。")
+            return spec
+        async with self.locks.setdefault(peer, asyncio.Lock()):
+            if peer in self.shown:
+                when, menu = self.shown[peer]
+                if time.monotonic() - when >= MENU_TTL:
+                    await send(peer, "序号已过期，请重新发 /model 查看。")
+                    return None
+            else:
+                menu = await self._read(peer)
+            number = int(token) if len(token) <= 3 else 0
+            if not 1 <= number <= len(menu.choices):
+                await send(peer, "序号超出范围，请发 /model 查看可用序号。")
+                return None
+            spec = menu.choices[number - 1]
+            if (
+                not force_new
+                and number == menu.current_number
+                and menu.sid
+                and spec.agent == menu.current.agent
+                and self.bridge.store.peer(peer)["sessions"].get(menu.current.key) == menu.sid
+            ):
+                return menu.current
+            return spec

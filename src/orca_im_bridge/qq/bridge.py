@@ -33,6 +33,7 @@ from ..config import (
 )
 from ..delivery import deliver
 from ..filelock import FileLock
+from ..mobile import HELP, ModelMenu, WELCOME
 from ..orca import (
     ORCA_MISSING_AGENT_CODES,
     _is_assistant_item,
@@ -290,6 +291,9 @@ class OrcaQQBridge:
         self.config = config
         self.account_id = config["app_id"]
         self.store = SessionStore(SESSIONS_PATH)
+        self.models = ModelMenu(
+            self, run_orca_json, run_orca_native_json, WORKTREE_ID, MODEL_PRESETS, _PRESET_MAP
+        )
         self.qq = QQBot(config, CACHE_DIR, STATE_DIR, self.on_qq_message)
         self._peer_locks: Dict[str, asyncio.Lock] = {}
         self._busy_peers: set[str] = set()
@@ -588,29 +592,6 @@ class OrcaQQBridge:
 
     # --- QQ commands ---
 
-    def _format_models_help(self, current_sid: str, spec: ModelSpec) -> str:
-        session = f"{current_sid[:8]}…" if current_sid else "尚未创建"
-        lines = [
-            f"🤖 {BOT_NAME} QQ 专属会话",
-            f"当前模型：{spec.key} — {spec.label}",
-            f"Orca 会话：{session}",
-            "",
-            "【切换模型】",
-            "发送 /model 名称 或 /m 名称",
-            *(
-                f"- {item.key} — {item.label} ({', '.join(item.aliases) or item.agent})"
-                for item in MODEL_PRESETS
-            ),
-            "- 自定义：agent:model[:effort]",
-            "",
-            "【会话管理】",
-            "- /compact [说明]：压缩上下文，部分代理支持附带说明",
-            "- /clear：清空上下文，保留模型和 Orca 会话 ID，无需参数",
-            "- /new [模型名] [首句]：新建会话，可指定模型并附首句提问",
-            "- /status：查看当前会话运行状态",
-        ]
-        return "\n".join(lines)
-
     async def _send_notice(self, peer_id: str, text: str, **kwargs) -> None:
         # Context command results also serve the CLI. Format only the QQ copy.
         await self.qq.send_text(peer_id, plain_text(text), **kwargs)
@@ -629,10 +610,12 @@ class OrcaQQBridge:
             await self._send_notice(peer_id, result.get("message") or result["error"])
             return True
 
-        if cmd in {"/help", "/start"} or cmd in {"/model", "/models", "/m"} and len(parts) == 1:
-            spec = self.store.get_active_spec(peer_id)
-            sid = self.store.peer(peer_id)["sessions"].get(spec.key, "")
-            await self._send_notice(peer_id, self._format_models_help(sid, spec))
+        if cmd in {"/help", "/start"}:
+            await self._send_notice(peer_id, HELP)
+            return True
+
+        if cmd in {"/model", "/models", "/m"} and len(parts) == 1:
+            await self.models.show(peer_id, self._send_notice)
             return True
 
         if cmd == "/status":
@@ -648,10 +631,12 @@ class OrcaQQBridge:
 
         if cmd in {"/model", "/models", "/m", "/new", "/reset"}:
             force_new = cmd in {"/new", "/reset"}
-            spec = resolve_model_spec(parts[1]) if len(parts) > 1 else self.store.get_active_spec(peer_id)
-            if spec is None:
-                await self._send_notice(peer_id, "⚠️ 未识别的模型，请发送 /model 查看可用列表。")
-                return True
+            if len(parts) > 1:
+                spec = await self.models.select(peer_id, parts[1], self._send_notice, force_new=force_new)
+                if spec is None:
+                    return True
+            else:
+                spec = self.store.get_active_spec(peer_id)
             if (
                 not force_new
                 and spec.key == self.store.get_active_spec(peer_id).key
@@ -851,6 +836,16 @@ class OrcaQQBridge:
     async def on_qq_message(self, event: InboundQQMessage) -> None:
         if self._stopping or not self.qq.allowed(event.chat_id):
             return
+        # Wait for the verified owner's first DM so the welcome can use a
+        # passive reply. Never consume a new quota slot on service restarts.
+        if self.config.get("welcome_on_first_dm") and not self.store.data.get("welcomed"):
+            self.store.data["welcomed"] = True
+            try:
+                await self._send_notice(event.chat_id, WELCOME)
+                self.store.save()
+            except Exception as error:
+                self.store.data.pop("welcomed", None)
+                logger.warning("QQ welcome failed (%s)", type(error).__name__)
         if (event.text or "").lstrip().startswith("/") and not event.media_paths:
             self._track_turn_task(asyncio.create_task(self._handle_message(event)))
             return

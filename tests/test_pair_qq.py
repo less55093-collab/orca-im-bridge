@@ -80,6 +80,7 @@ class PairQQ(unittest.TestCase):
         cfg = config.load(self.path, "qq")
         self.assertEqual(cfg["client_secret"], self.result.client_secret)
         self.assertEqual(cfg["app_id"], self.result.app_id)
+        self.assertTrue(cfg["welcome_on_first_dm"])
         self.assertEqual(cfg["allow_from"], [self.result.user_openid])
         self.assertEqual(cfg["allowed_openid"], self.result.user_openid)
         self.assertIs(cfg["auto_bind_first_dm"], False)

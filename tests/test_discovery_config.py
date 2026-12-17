@@ -98,6 +98,7 @@ class Setup(unittest.TestCase):
         if os.name != "nt":
             self.assertEqual((self.root / "state").stat().st_mode & 0o777, 0o700)
         self.assertFalse(cfg["auto_bind_first_dm"])
+        self.assertTrue(cfg["welcome_on_first_dm"])
         self.assertEqual(self.setup_qq()["allowed_openid"], peer)
         with self.assertRaises(ValueError):
             self.setup_qq("--openid", "B" * 32)
@@ -255,7 +256,11 @@ class Setup(unittest.TestCase):
         ):
             asyncio.run(cli.send_test(cfg))
         self.assertEqual(ipc.await_count, 3)
-        self.assertEqual(ipc.await_args.args[0], {"action": "send", "text": "✅ 已成功接入 Orca Bot"})
+        payload = ipc.await_args.args[0]
+        self.assertEqual(payload["action"], "send")
+        self.assertTrue(payload["text"].startswith("✅ 已成功接入 Orca Bot"))
+        for word in ("/model", "/m 2", "/new", "/compact", "/clear", "/status", "/help", "图片", "文件"):
+            self.assertIn(word, payload["text"])
 
     def test_configured_launch(self):
         from orca_im_bridge.weixin import bridge

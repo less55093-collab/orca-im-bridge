@@ -92,6 +92,10 @@ class OrcaStub:
     async def cli(self, *args, **kwargs):
         self.calls.append(("cli", args))
         command = args[:2]
+        if command == ("agent", "installed"):
+            return {"ok": True, "result": {"agents": [{"id": "codex", "name": "Codex"}]}}
+        if command == ("agent", "models"):
+            return {"ok": True, "result": {"models": [{"id": "example", "isDefault": True}]}}
         if command == ("agent", "launch"):
             sid = f"chat-{len(self.chats) + 1}"
             self.chats[sid] = f"pane-{sid}"
@@ -491,8 +495,9 @@ class BridgeTests(unittest.IsolatedAsyncioTestCase):
         await self.send("/help")
         await self.send("/status")
         await self.send("/model")
+        await self.idle()
         self.assertIn("尚未创建", self.texts()[1])
-        self.assertIn("Bot default", self.texts()[2])
+        self.assertIn("1. example ← 当前", self.texts()[2])
         self.assertFalse(self.orca.chats)
         await self.send("/new default first")
         await self.idle()
@@ -669,7 +674,7 @@ class BridgeTests(unittest.IsolatedAsyncioTestCase):
             await self.send(command)
             await self.idle()
         self.assertEqual(len(self.texts()), 5)
-        self.assertIn("【切换模型】", self.texts()[0])
+        self.assertIn("【Codex】", self.texts()[0])
         self.assertIn("/model 名称", self.texts()[0])
         self.assertIn("/clear", self.texts()[3])
         for text in self.texts():

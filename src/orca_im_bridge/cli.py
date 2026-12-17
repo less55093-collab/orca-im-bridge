@@ -16,6 +16,7 @@ from . import __version__, maintenance
 from .config import TIMEOUT_ERRORS, atomic, load, prepare, private_dir, save
 from .discovery import discover
 from .filelock import FileLock
+from .mobile import WELCOME
 from .privacy import check, linked, windows_owned
 from .service import preflight, service
 from .skill_installer import check_skill, install_controller, install_skill
@@ -212,7 +213,7 @@ async def send_test(cfg):
     if status.get("has_context") is False:
         print(hint)
         return
-    result = await bridge._ipc_call({"action": "send", "text": "✅ 已成功接入 Orca Bot"})
+    result = await bridge._ipc_call({"action": "send", "text": WELCOME})
     if not result.get("ok"):
         error = str(result.get("error", "unknown delivery error"))
         if any(
@@ -272,6 +273,8 @@ def _setup(args, pairing=None):
     cfg.setdefault("default_model", "default")
     cfg.setdefault("models", [{"key": a, "agent": a} for a in ("claude", "codex", "gemini")])
     if args.channel == "qq":
+        if not path.exists():
+            cfg["welcome_on_first_dm"] = True
         cfg.setdefault("allow_fake_ip", False)
         if not pairing:
             qq_setup(cfg, args)

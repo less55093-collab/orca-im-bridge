@@ -1,5 +1,7 @@
 # Orca IM Bridge
 
+> **AI assistant / Orca Bot setup** — When given this link, read [AGENT_SETUP.md](AGENT_SETUP.md) first. Follow it through installation and verification for the requested channel only. For a fresh checkout use `git clone https://github.com/less55093-collab/orca-im-bridge.git` outside the Bot home.
+
 [中文](README.md) · [Agent setup](AGENT_SETUP.md) · macOS + Windows 11 · Python 3.10+ · MIT
 
 > **Unofficial project.** No affiliation with or endorsement by Tencent, WeChat, QQ or Orca. The bridge runs on your computer and connects directly to the platforms without a third-party relay. Messages still reach the platforms and the models and tools you configure in Orca. For lawful personal use only. Assess platform terms, account risks and data exposure before use.
@@ -8,11 +10,11 @@
 
 **Connect personal WeChat (QR login):**
 
-> Please follow https://raw.githubusercontent.com/less55093-collab/orca-im-bridge/main/AGENT_SETUP.md to connect this Bot to my personal WeChat.
+> Connect this Bot to my personal WeChat using https://github.com/less55093-collab/orca-im-bridge
 
 **Connect QQ official bot:**
 
-> Please follow https://raw.githubusercontent.com/less55093-collab/orca-im-bridge/main/AGENT_SETUP.md to connect this Bot to my QQ platform bot.
+> Connect this Bot to QQ using https://github.com/less55093-collab/orca-im-bridge
 
 The Bot automatically discovers its home workspace and installs the local service and skill — no UUID copying, public inbound port, or separate model key required:
 - **WeChat**: scan the QR code shown locally, confirm on your phone, and send a DM.
@@ -109,13 +111,17 @@ Alternatively use `--app-secret-env VARIABLE_NAME` or `--app-secret-file /secure
 
 | DM on either channel | Effect |
 |---|---|
-| `/help`, `/model` or `/m` | List presets and current chat |
-| `/model codex [prompt]` | Switch or reuse a chat with recent context |
-| `/model agent:model[:effort]` | Select actual locally supported identifiers |
-| `/new [model] [prompt]` | Start a fresh conversation |
+| `/help` | Show phone commands |
+| `/model` or `/m` | Refresh the numbered shortlist by installed agent and see the current model |
+| `/model 2 [prompt]` or `/m 2` | Select the second entry. Numbers follow the last menu in this DM for 10 minutes |
+| `/model codex [prompt]` | Switch by preset or alias, reusing a chat with recent context |
+| `/model agent:model[:effort]` | Select any supported model, including those outside the shortlist |
+| `/new [number or name] [prompt]` | Start a fresh conversation |
 | `/compact [focus]` | Request compaction where supported |
 | `/clear` | Clear context while keeping logical ID and model. Disk history remains |
 | `/status` | Inspect chat and activity |
+
+On a fresh start, selecting a number before viewing a menu uses the live catalog. Send `/model` first to confirm the order. An agent without a model catalog may only offer its default. New QQ installations send a quick guide on the bound owner's first DM.
 
 ```sh
 orca-im weixin status

@@ -23,6 +23,7 @@ from .. import ipc, maintenance
 from ..attachments import read_attachment
 from ..config import TIMEOUT_ERRORS, ModelSpec, deadline, model_map, resolve, runtime
 from ..delivery import deliver
+from ..mobile import HELP, ModelMenu
 from ..orca import (
     ORCA_MISSING_AGENT_CODES,
     _is_assistant_item,
@@ -222,6 +223,9 @@ class OrcaWeixinBridge:
         self.config = config
         self.account_id = str(config["account_id"]).strip()
         self.store = SessionStore(SESSIONS_PATH)
+        self.models = ModelMenu(
+            self, run_orca_json, run_orca_native_json, WORKTREE_ID, MODEL_PRESETS, _PRESET_MAP
+        )
         self.wx = WeixinILinkClient(
             accounts_dir=ACCOUNTS_DIR,
             cache_dir=CACHE_DIR,
@@ -473,27 +477,6 @@ class OrcaWeixinBridge:
 
     # --- Slash Commands on WeChat ---
 
-    def _format_models_help(self, peer_id: str, current_sid: str, spec: ModelSpec) -> str:
-        lines = [
-            f"🤖 **{BOT_NAME} 微信专属会话 · 模型与指令**",
-            f"- **当前模型**：`{spec.key}` — {spec.label}",
-            f"- **Orca 会话**：`{current_sid[:8]}…`（微信 · {BOT_NAME}）",
-            "",
-            "**常用切换指令**（发 `/model 名称` 或 `/m 名称`）：",
-            *(
-                f"- {item.key} — {item.label} ({', '.join(item.aliases) or item.agent})"
-                for item in MODEL_PRESETS
-            ),
-            "- 自定义：`agent:model[:effort]`",
-            "",
-            "**会话管理**：",
-            "- `/compact [说明]`：压缩当前会话上下文，说明仅在当前代理支持时可用",
-            "- `/clear`：原地清空当前会话上下文，保留当前模型和 Orca 会话 ID，无参数",
-            "- `/new [模型名] [首句]`：新建空白会话，可指定模型并附首句提问",
-            "- `/status`：查看当前会话运行状态",
-        ]
-        return "\n".join(lines)
-
     async def _try_handle_slash_command(self, event: InboundWeixinMessage) -> bool:
         raw = (event.text or "").strip()
         if not raw.startswith("/") or event.media_paths:
@@ -509,8 +492,11 @@ class OrcaWeixinBridge:
             return True
 
         if cmd in {"/help", "/start"}:
-            sid, spec, _ = await self.ensure_peer_session(peer_id)
-            await self.wx.send_text(peer_id, self._format_models_help(peer_id, sid, spec))
+            await self.wx.send_text(peer_id, HELP)
+            return True
+
+        if cmd in {"/model", "/models", "/m"} and len(parts) == 1:
+            await self.models.show(peer_id, self.wx.send_text)
             return True
 
         if cmd in {"/status"}:
@@ -527,58 +513,38 @@ class OrcaWeixinBridge:
             await self.wx.send_text(peer_id, msg)
             return True
 
-        if cmd in {"/model", "/models", "/m"}:
-            if len(parts) == 1:
-                sid, spec, _ = await self.ensure_peer_session(peer_id)
-                await self.wx.send_text(peer_id, self._format_models_help(peer_id, sid, spec))
-                return True
-
-            target_raw = parts[1].strip()
-            spec = resolve_model_spec(target_raw)
-            if not spec:
-                await self.wx.send_text(
-                    peer_id,
-                    f"⚠️ 未识别的模型 `{target_raw}`。\n请发送 `/model` 查看支持的模型代号，或使用 `agent:model[:effort]` 格式。",
-                )
-                return True
-
-            if spec.key == self.store.get_active_spec(peer_id).key and self._peer_lock(peer_id).locked():
+        if cmd in {"/model", "/models", "/m", "/new", "/reset"}:
+            force_new = cmd in {"/new", "/reset"}
+            if len(parts) > 1:
+                spec = await self.models.select(peer_id, parts[1], self.wx.send_text, force_new=force_new)
+                if spec is None:
+                    return True
+            else:
+                spec = self.store.get_active_spec(peer_id)
+            if (
+                not force_new
+                and spec.key == self.store.get_active_spec(peer_id).key
+                and self._peer_lock(peer_id).locked()
+            ):
                 if len(parts) >= 3 and parts[2].strip():
                     await self._enqueue_turn(dataclasses.replace(event, text=parts[2].strip()))
                 else:
                     await self.wx.send_text(peer_id, f"{BOT_NAME} 已在使用 {spec.label} ({spec.key})")
                 return True
-            sid, _, created_new = await self._switch_model(peer_id, spec)
-            # If user wrote `/model codex 顺便帮我看下...`, execute the trailing prompt immediately!
-            trailing_prompt = parts[2].strip() if len(parts) >= 3 else ""
-            await self.wx.send_text(
-                peer_id,
-                f"✅ 已切换模型为 **{spec.label}** (`{spec.key}`)\n"
-                f"- 会话：`{sid[:8]}…`（{'新建专属会话' if created_new else '复用该模型已有会话'}）",
-            )
-            if trailing_prompt:
-                follow_event = dataclasses.replace(event, text=trailing_prompt)
-                await self._enqueue_turn(follow_event, interrupt=False)
-            return True
-
-        if cmd in {"/new", "/reset"}:
-            if len(parts) >= 2:
-                target_spec = resolve_model_spec(parts[1].strip())
-                if not target_spec:
-                    await self.wx.send_text(
-                        peer_id, f"⚠️ 未识别的模型 `{parts[1].strip()}`，发送 `/model` 查看可用列表。"
-                    )
-                    return True
+            sid, _, created = await self._switch_model(peer_id, spec, force_new=force_new)
+            if force_new:
+                notice = (
+                    f"🆕 已开启全新 **{BOT_NAME}** 微信会话\n"
+                    f"- **模型**：{spec.label} (`{spec.key}`)\n- **会话 ID**：`{sid[:8]}…`"
+                )
             else:
-                target_spec = self.store.get_active_spec(peer_id)
-            sid, spec, _ = await self._switch_model(peer_id, target_spec, force_new=True)
-            await self.wx.send_text(
-                peer_id,
-                f"🆕 已开启全新 **{BOT_NAME}** 微信会话\n- **模型**：{spec.label} (`{spec.key}`)\n- **会话 ID**：`{sid[:8]}…`",
-            )
+                notice = (
+                    f"✅ 已切换模型为 **{spec.label}** (`{spec.key}`)\n"
+                    f"- 会话：`{sid[:8]}…`（{'新建专属会话' if created else '复用该模型已有会话'}）"
+                )
+            await self.wx.send_text(peer_id, notice)
             if len(parts) >= 3 and parts[2].strip():
-                follow_event = dataclasses.replace(event, text=parts[2].strip())
-                await self._enqueue_turn(follow_event, interrupt=False)
+                await self._enqueue_turn(dataclasses.replace(event, text=parts[2].strip()), interrupt=False)
             return True
 
         return False

@@ -1,5 +1,7 @@
 # Orca IM Bridge
 
+> **AI 助手 / Orca Bot 接入入口**　收到本仓库链接后，先读 [AGENT_SETUP.md](AGENT_SETUP.md)，按手册完成用户指定通道的安装与验收。如需新副本，在 Bot 主目录外执行 `git clone https://github.com/less55093-collab/orca-im-bridge.git`。
+
 [English](README.en.md) · [智能体接入手册](AGENT_SETUP.md) · macOS + Windows 11 · Python 3.10+ · MIT
 
 > **非官方项目**，与腾讯、微信、QQ 和 Orca 均无隶属或背书关系。桥接进程在你的电脑上直连平台，无第三方桥接中转。消息仍会交给平台及你配置的 Orca 模型和工具。仅限个人合法合规使用，请自行评估平台条款、账号和数据风险。
@@ -8,11 +10,11 @@
 
 **接入个人微信（扫码即用）：**
 
-> 请按 https://raw.githubusercontent.com/less55093-collab/orca-im-bridge/main/AGENT_SETUP.md 为当前 Bot 接入个人微信。
+> 帮我把当前 Bot 接入个人微信：https://github.com/less55093-collab/orca-im-bridge
 
 **接入 QQ 官方机器人：**
 
-> 请按 https://raw.githubusercontent.com/less55093-collab/orca-im-bridge/main/AGENT_SETUP.md 为当前 Bot 接入 QQ 官方机器人。
+> 帮我把当前 Bot 接入 QQ：https://github.com/less55093-collab/orca-im-bridge
 
 Bot 会自动探测自己的主工作区，安装本地服务和 Skill，无需手抄 UUID、开放公网端口或另配模型密钥：
 - **微信**：电脑弹二维码后手机扫码确认，再从微信发一句话即可开始对话。
@@ -109,13 +111,17 @@ orca-im setup qq --app-id 'APP_ID' --prompt-secret --openid 'OWNER_OPENID' --ins
 
 | 手机指令，两端通用 | 行为 |
 |---|---|
-| `/help`、`/model` 或 `/m` | 列出预设和当前会话 |
-| `/model codex [问题]` | 切换或复用模型会话，带上近期上下文 |
-| `/model agent:model[:effort]` | 使用本机支持的实际标识直切 |
-| `/new [模型] [首句]` | 新建空白会话 |
+| `/help` | 查看手机指令 |
+| `/model` 或 `/m` | 查看当前模型，按已安装的智能体刷新精选列表 |
+| `/model 2 [问题]` 或 `/m 2` | 切到第 2 项。按这条私聊里上次看到的序号选择，10 分钟内有效 |
+| `/model codex [问题]` | 用预设或别名切换，复用已有会话并带上近期上下文 |
+| `/model agent:model[:effort]` | 用完整标识直切，包括精选列表外的受支持模型 |
+| `/new [序号或名称] [首句]` | 新建空白会话 |
 | `/compact [重点]` | 请求压缩，支持程度取决于 Agent |
 | `/clear` | 清上下文，保留逻辑会话 ID 和模型，不删除磁盘历史 |
 | `/status` | 查询当前会话和运行状态 |
+
+服务启动后没看过列表就发序号，会按实时目录选择。建议先发 `/model` 确认顺序。没有模型目录的智能体可能只提供默认选项。新装 QQ 后，绑定者首次私聊时会收到一份简短指令提示。
 
 ```sh
 orca-im weixin status
