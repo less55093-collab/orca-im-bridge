@@ -19,11 +19,11 @@ from collections import Counter
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
-from .. import ipc, maintenance
+from .. import bots, ipc, maintenance
 from ..attachments import read_attachment
 from ..config import TIMEOUT_ERRORS, ModelSpec, deadline, model_map, resolve, runtime
 from ..delivery import deliver
-from ..mobile import HELP, ModelMenu
+from ..mobile import HELP
 from ..orca import (
     ORCA_MISSING_AGENT_CODES,
     _is_assistant_item,
@@ -121,11 +121,12 @@ async def run_orca_json(*args: str, timeout: float = 30.0, allow_error_json=Fals
 
 
 async def run_orca_native_json(method, params, *, timeout=15.0):
-    return await native_call(ORCA_BIN, BOT_HOME, method, params, timeout=timeout)
+    return await native_call(ORCA_BIN, bots.home(BOT_HOME), method, params, timeout=timeout)
 
 
 async def _run_orca_process(*args, **kwargs):
-    return await run_process(BOT_HOME, *args, **kwargs)
+    catalog = args[0][1:3] in (("bot", "list"), ("worktree", "ps"))
+    return await run_process(STATE_DIR if catalog else bots.home(BOT_HOME), *args, **kwargs)
 
 
 def _is_queued(page: Dict[str, Any], operation_id: str) -> bool:
@@ -144,66 +145,14 @@ def _is_legacy_weixin_mail(item: Dict[str, Any]) -> bool:
     return any(message.get("from") == "weixin" for message in mail.get("messages") or [])
 
 
-class SessionStore:
-    """Persists per-WeChat-peer active model, per-model Orca session IDs, and delivered message hashes."""
+class SessionStore(bots.BotSessions):
+    cursor_fields = ("last_seen_assistant_hash",)
 
-    def __init__(self, path: Path):
-        self.path = path
-        raw = read_json(path)
-        self.data: Dict[str, Any] = raw if isinstance(raw, dict) else {"peers": {}}
-        self.data.setdefault("peers", {})
+    def __init__(self, path: Path, config=None):
+        super().__init__(path, read_json(path), config or SETTINGS)
 
     def save(self) -> None:
         atomic_json_write(self.path, self.data)
-
-    def peer(self, peer_id: str) -> Dict[str, Any]:
-        peers = self.data.setdefault("peers", {})
-        entry = peers.get(peer_id)
-        if not isinstance(entry, dict):
-            entry = {
-                "active_model": DEFAULT_MODEL_KEY,
-                "custom_specs": {},
-                "sessions": {},  # model_key -> session_id
-                "pending_handoff_from": None,  # previous session_id after model switch
-                "last_seen_assistant_hash": {},  # session_id -> sha1
-            }
-            peers[peer_id] = entry
-            self.save()
-        entry.setdefault("active_model", DEFAULT_MODEL_KEY)
-        entry.setdefault("custom_specs", {})
-        entry.setdefault("sessions", {})
-        entry.setdefault("pending_handoff_from", None)
-        entry.setdefault("last_seen_assistant_hash", {})
-        return entry
-
-    def get_active_spec(self, peer_id: str) -> ModelSpec:
-        p = self.peer(peer_id)
-        key = str(p.get("active_model") or DEFAULT_MODEL_KEY)
-        spec = resolve_model_spec(key)
-        if spec:
-            return spec
-        custom = (p.get("custom_specs") or {}).get(key)
-        if isinstance(custom, dict):
-            return ModelSpec(
-                key=key,
-                agent=custom["agent"],
-                model=custom["model"],
-                effort=custom.get("effort"),
-                label=custom.get("label", key),
-            )
-        return _PRESET_MAP[DEFAULT_MODEL_KEY]
-
-    def set_active_spec(self, peer_id: str, spec: ModelSpec) -> None:
-        p = self.peer(peer_id)
-        p["active_model"] = spec.key
-        if spec.key.lower() not in _PRESET_MAP:
-            p.setdefault("custom_specs", {})[spec.key] = {
-                "agent": spec.agent,
-                "model": spec.model,
-                "effort": spec.effort,
-                "label": spec.label,
-            }
-        self.save()
 
 
 def _hash_text(text: str) -> str:
@@ -222,10 +171,8 @@ class OrcaWeixinBridge:
     def __init__(self, config: Dict[str, Any]):
         self.config = config
         self.account_id = str(config["account_id"]).strip()
-        self.store = SessionStore(SESSIONS_PATH)
-        self.models = ModelMenu(
-            self, run_orca_json, run_orca_native_json, WORKTREE_ID, MODEL_PRESETS, _PRESET_MAP
-        )
+        self.store = SessionStore(SESSIONS_PATH, {**SETTINGS, **config})
+        self.bots = bots.BotMenu(self, run_orca_json, run_orca_native_json)
         self.wx = WeixinILinkClient(
             accounts_dir=ACCOUNTS_DIR,
             cache_dir=CACHE_DIR,
@@ -238,6 +185,8 @@ class OrcaWeixinBridge:
             group_allow_from=list(config.get("group_allow_from") or []),
             on_message=self.on_weixin_message,
         )
+        if any(r["others"] for r in self.store.routes.values()):
+            self.wx.isolate_quotes()
         self._peer_locks: Dict[str, asyncio.Lock] = {}
         self._busy_peers: set[str] = set()  # peers executing a foreground turn or context command
         self._active_turns: Counter[str] = Counter()
@@ -281,41 +230,37 @@ class OrcaWeixinBridge:
         if not self.wx.owner_user_id or self.wx.allow_from != [self.wx.owner_user_id]:
             raise ValueError("WeChat account and owner mismatch")
         await self.wx.start()
-        # Seed default owner's initial session if configured and not yet recorded
-        initial_sid = str(self.config.get("initial_session_id") or "").strip()
-        owner_uid = self.wx.owner_user_id or str(self.config.get("owner_user_id") or "").strip()
-        if initial_sid and owner_uid:
-            p = self.store.peer(owner_uid)
-            if not p["sessions"].get(DEFAULT_MODEL_KEY):
-                if await self._session_is_alive(initial_sid):
-                    p["sessions"][DEFAULT_MODEL_KEY] = initial_sid
-                    _, last_text = await self._read_session_state_and_last_assistant(initial_sid)
-                    if last_text:
-                        p["last_seen_assistant_hash"][initial_sid] = _hash_text(last_text)
-                    self.store.save()
-                    logger.info(
-                        "Bound initial default session %s to owner %s", initial_sid, safe_id(owner_uid)
-                    )
-
-        for peer_id, peer in list((self.store.data.get("peers") or {}).items()):
-            if not isinstance(peer, dict):
-                continue
-            for sid in set((peer.get("sessions") or {}).values()):
-                if not sid or not isinstance(sid, str):
-                    continue
-                try:
-                    native_sid = await self._resolve_native_session(sid)
-                    page = await self._context_journal_page(native_sid, limit=100)
-                    if self._ensure_delivery_baseline(peer, sid, page.get("items") or []):
-                        self.store.save()
-                except Exception as exc:
-                    logger.warning(
-                        "Could not initialize assistant delivery baseline for %s: %s", sid[:8], exc
-                    )
-
+        try:
+            async with self.bots.scope(self.wx.owner_user_id):
+                await self._seed_sessions(self.wx.owner_user_id)
+        except Exception as exc:
+            logger.warning("Orca initialization deferred (%s)", type(exc).__name__)
         self._ipc_server = await ipc.start(self, SOCKET_PATH)
         self._watcher_task = asyncio.create_task(self._async_session_watcher(), name="orca-session-watcher")
         logger.info("OrcaWeixinBridge started; IPC socket at %s", SOCKET_PATH)
+
+    async def _seed_sessions(self, owner_uid):
+        p = self.store.peer(owner_uid)
+        initial_sid = str(self.config.get("initial_session_id") or "").strip()
+        if initial_sid and self.store.original(owner_uid) and not p["sessions"].get(DEFAULT_MODEL_KEY):
+            if await self._session_is_alive(initial_sid):
+                p["sessions"][DEFAULT_MODEL_KEY] = initial_sid
+                _, last_text = await self._read_session_state_and_last_assistant(initial_sid)
+                if last_text:
+                    p["last_seen_assistant_hash"][initial_sid] = _hash_text(last_text)
+                self.store.save()
+        for sid in set(p["sessions"].values()):
+            if not sid or not isinstance(sid, str):
+                continue
+            try:
+                if not await bots.owns(run_orca_json, sid):
+                    continue
+                native_sid = await self._resolve_native_session(sid)
+                page = await self._context_journal_page(native_sid, limit=100)
+                if self._ensure_delivery_baseline(p, sid, page.get("items") or []):
+                    self.store.save()
+            except Exception as exc:
+                logger.warning("Could not initialize assistant baseline (%s)", type(exc).__name__)
 
     async def stop(self) -> None:
         self._stopping = True
@@ -346,6 +291,8 @@ class OrcaWeixinBridge:
         if not session_id:
             return False
         try:
+            if bots.current.get():
+                return await bots.owns(run_orca_json, session_id, check_missing=True)
             chats_resp = await run_orca_json("bot", "chats", "--bot", BOT_NAME, "--all")
             chats = (chats_resp.get("result") or {}).get("chats")
             if chats_resp.get("ok") is not True or not isinstance(chats, list):
@@ -381,6 +328,9 @@ class OrcaWeixinBridge:
         if target.get("kind") != "chat" or target.get("orcaSessionId") != sid:
             raise RuntimeError("无法确认当前 Orca 会话。请在 Orca 核对会话后重试。")
         places = target.get("places") or []
+        bot = bots.current.get()
+        if bot and any(p.get("worktreeId", bot.worktree) != bot.worktree for p in places):
+            raise RuntimeError(bots.UNAVAILABLE)
         if not places:
             return sid
         pane_key = str(places[0].get("paneKey") or "")
@@ -424,7 +374,7 @@ class OrcaWeixinBridge:
         tail = msgs[-max_messages:]
         lines: List[str] = []
         for m in tail:
-            role_label = OWNER_NAME if m.get("role") == "user" else BOT_NAME
+            role_label = OWNER_NAME if m.get("role") == "user" else bots.name(BOT_NAME)
             txt = str(m.get("text") or "").strip()
             # Strip bridge envelope header if present
             if _wx_marker(txt) and "---\n" in txt:
@@ -441,7 +391,7 @@ class OrcaWeixinBridge:
             "--agent",
             spec.agent,
             "--worktree",
-            WORKTREE_ID,
+            bots.worktree(WORKTREE_ID),
             "--surface",
             "chat",
         ]
@@ -451,10 +401,11 @@ class OrcaWeixinBridge:
             cmd.extend(["--effort", spec.effort])
         resp = await run_orca_json(*cmd, timeout=45.0)
         outcome = (resp.get("result") or {}).get("outcome") or {}
-        sid = str(outcome.get("sessionId") or "").strip()
-        if not sid:
-            raise RuntimeError("Orca agent launch returned no session ID")
-        chat_title = f"微信 · {BOT_NAME} ({spec.label})"
+        sid = outcome.get("sessionId")
+        if (resp.get("ok") is not True or not isinstance(sid, str) or not sid.strip()
+                or not await bots.owns(run_orca_json, sid)):
+            raise RuntimeError("Orca did not confirm a new chat for this Bot")
+        chat_title = f"微信 · {bots.name(BOT_NAME)} ({spec.label})"
         with contextlib.suppress(Exception):
             await run_orca_json("chat", "rename", "--session", sid, "--name", chat_title)
         logger.info("Created new Orca Bot session %s (%s)", sid, chat_title)
@@ -479,6 +430,9 @@ class OrcaWeixinBridge:
 
     async def _try_handle_slash_command(self, event: InboundWeixinMessage) -> bool:
         raw = (event.text or "").strip()
+        if bots.command(raw) in {"/bot", "/b"}:
+            await self.bots.handle(event, self.wx.send_text)
+            return True
         if not raw.startswith("/") or event.media_paths:
             return False
         parts = raw.split(None, 2)
@@ -496,7 +450,8 @@ class OrcaWeixinBridge:
             return True
 
         if cmd in {"/model", "/models", "/m"} and len(parts) == 1:
-            await self.models.show(peer_id, self.wx.send_text)
+            await self.bots.models(peer_id).show(peer_id, self.wx.send_text)
+            self.bots.needs_model_menu.discard(peer_id)
             return True
 
         if cmd in {"/status"}:
@@ -504,7 +459,7 @@ class OrcaWeixinBridge:
             state, _ = await self._get_session_show(sid)
             busy = sid in self._active_turns or state == "working"
             msg = (
-                f"📡 **{BOT_NAME} 微信网关状态**\n"
+                f"📡 **{bots.name(BOT_NAME)} 微信网关状态**\n"
                 f"- **状态**：{'⏳ 思考/执行中 (`working`)' if busy else '✅ 空闲就绪 (`idle`)'}\n"
                 f"- **当前模型**：`{spec.key}` ({spec.label})\n"
                 f"- **Orca 会话 ID**：`{sid}`\n"
@@ -516,7 +471,12 @@ class OrcaWeixinBridge:
         if cmd in {"/model", "/models", "/m", "/new", "/reset"}:
             force_new = cmd in {"/new", "/reset"}
             if len(parts) > 1:
-                spec = await self.models.select(peer_id, parts[1], self.wx.send_text, force_new=force_new)
+                if peer_id in self.bots.needs_model_menu and parts[1].isdecimal():
+                    await self.wx.send_text(peer_id, "已切换 Bot，请先发 /model 刷新模型序号。")
+                    return True
+                spec = await self.bots.models(peer_id).select(
+                    peer_id, parts[1], self.wx.send_text, force_new=force_new
+                )
                 if spec is None:
                     return True
             else:
@@ -529,12 +489,12 @@ class OrcaWeixinBridge:
                 if len(parts) >= 3 and parts[2].strip():
                     await self._enqueue_turn(dataclasses.replace(event, text=parts[2].strip()))
                 else:
-                    await self.wx.send_text(peer_id, f"{BOT_NAME} 已在使用 {spec.label} ({spec.key})")
+                    await self.wx.send_text(peer_id, f"{bots.name(BOT_NAME)} 已在使用 {spec.label} ({spec.key})")
                 return True
             sid, _, created = await self._switch_model(peer_id, spec, force_new=force_new)
             if force_new:
                 notice = (
-                    f"🆕 已开启全新 **{BOT_NAME}** 微信会话\n"
+                    f"🆕 已开启全新 **{bots.name(BOT_NAME)}** 微信会话\n"
                     f"- **模型**：{spec.label} (`{spec.key}`)\n- **会话 ID**：`{sid[:8]}…`"
                 )
             else:
@@ -748,17 +708,22 @@ class OrcaWeixinBridge:
     # --- Inbound Debounce & Turn Execution ---
 
     async def on_weixin_message(self, event: InboundWeixinMessage) -> None:
-        if self._stopping:
+        if (self._stopping or event.chat_type != "dm" or event.sender_id != event.chat_id
+                or not self.wx._is_dm_allowed(event.sender_id)):
             return
-        if (event.text or "").lstrip().startswith("/") and not event.media_paths:
-            self._track_turn_task(asyncio.create_task(self._handle_message(event)))
-            return
-        await self._handle_message(event)
+        await self.bots.receive(event, self.wx.send_text)
+
+    def _reset_bot_cache(self, peer_id):
+        self._recent_manual_hashes.pop(peer_id, None)
+        self.wx.isolate_quotes()
 
     async def _handle_message(self, event):
         try:
-            if await self._try_handle_slash_command(event):
+            if await self.bots.handle_command(event):
                 return
+        except bots.RouteError as error:
+            await self.wx.send_text(event.chat_id, str(error))
+            return
         except Exception:
             await self.wx.send_text(event.chat_id, "⚠️ 微信指令执行失败，请稍后重试。")
             return
@@ -1003,6 +968,14 @@ class OrcaWeixinBridge:
         batch: List[InboundWeixinMessage],
         turn: WeixinTurn,
     ) -> None:
+        try:
+            async with self.bots.scope(peer_id):
+                await self._dispatch_batch(peer_id, batch, turn)
+        except bots.RouteError:
+            if not turn.superseded and not self._stopping:
+                await self.wx.send_text(peer_id, bots.UNAVAILABLE)
+
+    async def _dispatch_batch(self, peer_id, batch, turn):
         stop_typing = asyncio.Event()
         typing_task = asyncio.create_task(self._typing_keepalive(peer_id, stop_typing))
         session_id = ""
@@ -1021,7 +994,8 @@ class OrcaWeixinBridge:
                 self.store.save()
             prev_sid = str(peer.get("pending_handoff_from") or "").strip()
             handoff_context = ""
-            if prev_sid and prev_sid != session_id:
+            if (prev_sid and prev_sid != session_id and prev_sid in peer["sessions"].values()
+                    and await bots.owns(run_orca_json, prev_sid)):
                 handoff_context = await self._build_recent_context_snippet(prev_sid)
 
             text = self._compose_orca_envelope(
@@ -1083,10 +1057,10 @@ class OrcaWeixinBridge:
             if not replies:
                 logger.warning("Turn %s finished with empty reply on session %s", turn.marker, session_id)
         except Exception as exc:
-            logger.error("Error executing Weixin->Orca turn for %s: %s", safe_id(peer_id), exc, exc_info=True)
+            logger.error("Weixin turn failed for %s (%s)", safe_id(peer_id), type(exc).__name__)
             if not turn.superseded:
                 with contextlib.suppress(Exception):
-                    await self.wx.send_text(peer_id, f"⚠️ 调用 Orca Bot 会话出错：{exc}")
+                    await self.wx.send_text(peer_id, "⚠️ 本轮处理失败，请在 Orca 查看会话。")
         finally:
             turn.stopping = True
             try:
@@ -1639,9 +1613,10 @@ class OrcaWeixinBridge:
             try:
                 await asyncio.sleep(WATCHER_POLL_SECONDS)
                 peers = self.store.data.get("peers") or {}
-                for peer_id, pdata in list(peers.items()):
-                    if not isinstance(pdata, dict):
+                for peer_id in list(peers):
+                    if not self.wx._is_dm_allowed(peer_id):
                         continue
+                    pdata = self.store.peer(peer_id)
                     active_key = str(pdata.get("active_model") or DEFAULT_MODEL_KEY)
                     sid = str((pdata.get("sessions") or {}).get(active_key) or "").strip()
                     lock = self._peer_lock(peer_id)
@@ -1652,7 +1627,7 @@ class OrcaWeixinBridge:
                         or lock.locked()
                     ):
                         continue
-                    async with lock:
+                    async with lock, self.bots.scope(peer_id, verify_chat=True, watcher=True):
                         native_sid = await self._resolve_native_session(sid)
                         page = await self._context_journal_page(native_sid, limit=100)
                         current_key = str(pdata.get("active_model") or DEFAULT_MODEL_KEY)
@@ -1728,13 +1703,21 @@ class OrcaWeixinBridge:
     async def _dispatch_ipc(self, action: str, req: Dict[str, Any]) -> Dict[str, Any]:
         if req.get("to") and req["to"] != self._default_peer_id():
             raise ValueError("Only the bound owner is allowed")
+        peer_id = self._default_peer_id()
+        try:
+            async with self.bots.scope(
+                peer_id, verify_chat=action in {"status", "clear", "compact"}, manual=action == "send"
+            ):
+                return await self._dispatch_active_ipc(peer_id, action, req)
+        except bots.RouteError as error:
+            return {"ok": False, "error": str(error)}
+
+    async def _dispatch_active_ipc(self, peer_id, action, req):
         if action in {"compact", "clear"}:
-            peer_id = str(req.get("to") or "").strip() or self._default_peer_id()
             instructions = str(req.get("instructions") or "").strip()
             return await self._run_context_command(peer_id, action, instructions)
 
         if action == "status":
-            peer_id = str(req.get("to") or "").strip() or self._default_peer_id()
             p = self.store.peer(peer_id)
             spec = self.store.get_active_spec(peer_id)
             sid = str((p.get("sessions") or {}).get(spec.key) or "")
@@ -1745,6 +1728,7 @@ class OrcaWeixinBridge:
                 "owner_user_id": self.wx.owner_user_id,
                 "has_context": bool(self.wx.token_store.get(self.account_id, peer_id)),
                 "peer_id": peer_id,
+                "bot_name": bots.name(BOT_NAME),
                 "active_model": spec.key,
                 "model_label": spec.label,
                 "session_id": sid,
@@ -1753,7 +1737,6 @@ class OrcaWeixinBridge:
             }
 
         if action == "send":
-            peer_id = str(req.get("to") or "").strip() or self._default_peer_id()
             text = str(req.get("text") or "").strip()
             files = [str(f).strip() for f in (req.get("files") or []) if str(f).strip()]
             sent_ids: List[str] = []
@@ -1768,8 +1751,7 @@ class OrcaWeixinBridge:
             return {"ok": True, "to": peer_id, "message_ids": sent_ids}
 
         if action == "switch_model":
-            peer_id = str(req.get("to") or "").strip() or self._default_peer_id()
-            spec = resolve_model_spec(str(req.get("model") or ""))
+            spec = resolve(str(req.get("model") or ""), self.bots.models(peer_id).lookup)
             if not spec:
                 return {"ok": False, "error": f"Unknown model: {req.get('model')}"}
             sid, _, created = await self._switch_model(peer_id, spec, force_new=bool(req.get("force_new")))

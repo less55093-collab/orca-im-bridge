@@ -484,6 +484,12 @@ class AsyncTests(Fixture, unittest.IsolatedAsyncioTestCase):
 
     async def test_weixin_switch_error_preserves_selection_and_replies(self):
         self.app.wx.send_text = AsyncMock()
+        self.app.bots.cli = AsyncMock(side_effect=[
+            {"ok": True, "result": {"bots": [{"name": "Demo", "id": "demo", "agent": "test"}]}},
+            {"ok": True, "result": {"worktrees": [
+                dict(bot="Demo", botHome=True, path=str(self.base), worktreeId="folder:demo")
+            ]}},
+        ])
         self.app._create_session = AsyncMock(side_effect=RuntimeError())
         event = ilink.InboundWeixinMessage("owner", "owner", "dm", "id", "/model codex", [], [], 0)
         await self.app.on_weixin_message(event)

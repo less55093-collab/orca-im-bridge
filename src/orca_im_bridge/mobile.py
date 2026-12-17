@@ -11,12 +11,17 @@ from .config import ModelSpec, deadline, resolve
 from .orca import ORCA_MISSING_AGENT_CODES, _orca_error_code
 
 WELCOME = """✅ 已成功接入 Orca Bot，可直接发图片或文件
+/bot 看 Bot，/b 2 切到第 2 个
 /model 看模型，/m 2 切到第 2 个
 /new 开新对话，/compact 压缩上下文
 /clear 清空上下文，/status 看状态
 随时发 /help 查看完整指令"""
 
 HELP = """可以直接发消息、图片或文件。
+/bot 或 /b 查看本机 Bot，标出当前选择
+/bot 序号 或 /bot 名称 切换，可接问题
+例如 /b 2 整理一下，或 /bot "工作 助手" 你好
+序号先看列表，10 分钟有效。切回可续聊。
 /model 或 /m 按智能体查看模型
 /model 序号 或 /model 名称 切换，后面可接问题
 例如 /m 2 帮我总结一下

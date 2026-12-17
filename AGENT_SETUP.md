@@ -10,7 +10,7 @@ Use the owner's language. Install only the requested channel. Keep all codes, li
 
 ## 1. 识别与准备 / Preflight
 
-确认 Orca 已运行。不要使用管理员权限。若当前账户已有同通道桥接在轮询，先说明冲突，保留原服务。使用 Bot home 外的持久目录。已存在的仓库先核对来源，不重置、不覆盖。检查安装脚本后再执行。在同一终端保留工作路径，或在新的终端先切回该目录。
+接入前请说明，绑定者可以从私聊切换到当前 Orca 用户可用的其他本机 Bot，并使用其工具。确认 Orca 已运行。不要使用管理员权限。若当前账户已有同通道桥接在轮询，先说明冲突，保留原服务。使用 Bot home 外的持久目录。已存在的仓库先核对来源，不重置、不覆盖。检查安装脚本后再执行。在同一终端保留工作路径，或在新的终端先切回该目录。
 
 **macOS**
 
@@ -62,7 +62,7 @@ Below, `orca-im` means `./bin/orca-im` on macOS and `& .\.venv\Scripts\python.ex
 orca-im setup weixin --open-qr --install-service --install-skill --send-test
 ```
 
-Run in the background with a 15-minute timeout. Prompt the owner as soon as the preview opens, then wait for the same job. A first login may have no context token. A successful exit with a `/status` hint means the daemon is ready but the test message was not delivered. After the owner sends `/status`, retry only `orca-im weixin send --text '✅ 已接入，可发图和文件。/model 看模型，/m 2 切换，/new 开新对话，/compact 压缩，/clear 清空上下文，/status 看状态，/help 查看完整指令。'` if necessary. For an expired session (`-14`), stop this service, run `orca-im weixin login --open-qr` and start it again.
+Run in the background with a 15-minute timeout. Prompt the owner as soon as the preview opens, then wait for the same job. A first login may have no context token. A successful exit with a `/status` hint means the daemon is ready but the test message was not delivered. After the owner sends `/status`, retry only `orca-im weixin send --text '✅ 已接入，可发图和文件。/bot 看 Bot，/b 2 切换，/model 看模型，/m 2 切换，/new 开新对话，/compact 压缩，/clear 清空上下文，/status 看状态，/help 查看完整指令。'` if necessary. For an expired session (`-14`), stop this service, run `orca-im weixin login --open-qr` and start it again.
 
 ## 2B. QQ 官方机器人 / QQ
 
@@ -115,7 +115,7 @@ Substitute verified values. Alternatively use `--app-secret-env QQ_APP_SECRET`. 
 
 New QQ installations send a short welcome on the bound owner's first private message after startup. Do not send a separate proactive test or reuse a pairing challenge. For QQ, check locally that private message events are enabled, `gateway_connected` is true, `waiting_for_first_dm` is absent or false and the expected account is bound. Filter output locally to booleans. Keep identifiers, paths and raw status private. Stop only the affected service if the binding is unexpected, preserving the configuration.
 
-Run `orca-im service status weixin` and `orca-im weixin status` (substitute `qq` for QQ). Verify a real phone reply to `/status` and one ordinary message. Distinguish a registered service, an online gateway and confirmed delivery. Inspect `logs/bridge.log`, `logs/bridge.error.log` and, on macOS, `logs/launchd.stderr.log` locally. Report only the channel, Bot, verified steps, remaining checks and relative controller filename. A requested rollback uses `orca-im service uninstall weixin` or `orca-im service uninstall qq`. Preserve credentials, data, skills and unrelated services.
+Run `orca-im service status weixin` and `orca-im weixin status` (substitute `qq` for QQ). Verify a real phone reply to `/status` and one ordinary message. Ask the owner to check the current marker with `/bot` without switching or sharing the list. A switch changes only the phone conversation, not the service or installed Skill. Distinguish a registered service, an online gateway and confirmed delivery. Inspect `logs/bridge.log`, `logs/bridge.error.log` and, on macOS, `logs/launchd.stderr.log` locally. Report only the channel, Bot, verified steps, remaining checks and relative controller filename. A requested rollback uses `orca-im service uninstall weixin` or `orca-im service uninstall qq`. Preserve credentials, data, skills and unrelated services.
 
 On Windows, run the matching command from that channel's data directory. `Bypass` applies only to the new PowerShell process. Keep the system policy unchanged. For arbitrary message content, replace `status` with `send --text-file 'message.txt'` using a private UTF-8 file. Reserve `.cmd` for fixed manual commands.
 
@@ -130,9 +130,9 @@ powershell -NoProfile -ExecutionPolicy Bypass -File '.\qq-ctl.ps1' status
 
 ```text
 直接发消息、图片或文件就能聊。
+/bot 看本机 Bot，/bot 2 或 /b 2 切换，切回可续聊。
 /model 看模型，/model 2 或 /m 2 切到第 2 个，还能接着写问题。
 /new 开新对话，也可以发 /new 2 加上第一句话。
-/compact 压缩上下文，保留重点。
-/clear 清空上下文，保留当前模型和会话。
+/compact 压缩上下文，/clear 清空上下文。
 /status 看状态，/help 看完整指令。
 ```

@@ -1,0 +1,610 @@
+"""Local Bot discovery, phone selection and task-local Orca routing."""
+
+from __future__ import annotations
+
+import asyncio
+import contextlib
+import re
+import time
+import unicodedata
+from collections import Counter
+from contextvars import ContextVar
+from copy import deepcopy
+from dataclasses import dataclass, replace
+from pathlib import Path
+
+from .config import ModelSpec, model_map, resolve
+from .mobile import MENU_TTL, ModelMenu
+from .orca import ORCA_MISSING_AGENT_CODES, _orca_error_code
+
+UNAVAILABLE = "无法确认本机 Bot，请发 /bot 刷新后重试。"
+BUSY = "还有消息或指令正在处理，请等回复完成后再切换 Bot。"
+SWITCHING = "正在切换 Bot，这条消息未发送，请确认当前 Bot 后重发。"
+
+
+class RouteError(RuntimeError):
+    """Only safe, fixed messages may reach the phone or IPC client."""
+
+
+@dataclass(frozen=True)
+class Bot:
+    id: str
+    name: str
+    agent: str
+    worktree: str
+    home: Path
+
+
+# A send/interrupt task inherits its own immutable target, never a process-wide
+# "current bot". In particular, native RPCs must also run from the right home.
+current: ContextVar[Bot | None] = ContextVar("im_bot", default=None)
+
+
+def home(default):
+    bot = current.get()
+    return bot.home if bot else default
+
+
+def name(default):
+    bot = current.get()
+    return bot.name if bot else default
+
+
+def worktree(default):
+    bot = current.get()
+    return bot.worktree if bot else default
+
+
+def _key(text):
+    return " ".join(unicodedata.normalize("NFKC", text).casefold().split())
+
+
+def _local(row):
+    return (
+        row.get("hostId", "local") == "local"
+        and not any(
+            row.get(k)
+            for k in (
+                "remote",
+                "isRemote",
+                "on",
+                "onClient",
+                "onServer",
+                "serverId",
+                "clientId",
+                "paired",
+                "hostName",
+                "unavailable",
+                "disabled",
+                "archived",
+                "isArchived",
+            )
+        )
+        and all(
+            row.get(k, True) is True
+            for k in (
+                "available",
+                "enabled",
+                "canUse",
+                "accessible",
+                "canChat",
+                "isLocal",
+                "reachable",
+                "allowed",
+            )
+        )
+    )
+
+
+def _valid_name(value):
+    # Names are shown verbatim and used as CLI arguments, including on Windows.
+    return (
+        value == value.strip()
+        and 0 < len(value) <= 96
+        and not value.startswith("-")
+        and all(c.isprintable() and c not in r'|\<>*%&^!"/#~' + "'\x60[]←" for c in value)
+    )
+
+
+def _counts(rows, field):
+    return Counter(row.get(field) for row in rows)
+
+
+@dataclass(frozen=True)
+class Catalog:
+    choices: tuple[Bot, ...]
+    # Keep even unavailable names as ambiguity guards, never as menu entries.
+    names: frozenset[str]
+
+    @classmethod
+    async def read(cls, cli):
+        async def fetch(*args):
+            resp = await cli(*args, "--environment", "local", timeout=8)
+            data = resp["result"]
+            if resp.get("ok") is not True or data.get("truncated"):
+                raise ValueError(UNAVAILABLE)
+            return data
+
+        listing, workspaces = await asyncio.gather(
+            fetch("bot", "list"), fetch("worktree", "ps", "--limit", "500")
+        )
+        rows, trees = listing["bots"], workspaces["worktrees"]
+        if not isinstance(rows, list) or not isinstance(trees, list):
+            raise TypeError(UNAVAILABLE)
+        names = Counter(_key(row["name"]) for row in rows)
+        ids = _counts(rows, "id")
+        homes = [t for t in trees if t.get("botHome") is True and _local(t)]
+        by_name = _counts(homes, "bot")
+        by_id = _counts(trees, "worktreeId")
+        paths = Counter(Path(t["path"]) for t in homes)
+        choices = []
+        for row in rows:
+            label, identity, agent = row["name"], row.get("id"), row.get("agent")
+            if (
+                not _local(row)
+                or row.get("paused", False) is not False
+                or not _valid_name(label)
+                or names[_key(label)] != 1
+                or ids[identity] != 1
+                or not isinstance(identity, str)
+                or not identity.strip()
+                or not isinstance(agent, str)
+                or not re.fullmatch(r"[\w][\w.-]*", agent)
+                or by_name[label] != 1
+            ):
+                continue
+            tree = next(t for t in homes if t["bot"] == label)
+            path, wid = Path(tree["path"]), tree.get("worktreeId")
+            if (
+                not path.is_absolute()
+                or not path.is_dir()
+                or paths[path] != 1
+                or tree.get("botId", identity) != identity
+                or not isinstance(wid, str)
+                or not re.fullmatch(r"[\w][\w:.-]*", wid)
+                or by_id[wid] != 1
+            ):
+                continue
+            choices.append(Bot(identity, label, agent, wid, path))
+        return cls(tuple(sorted(choices, key=lambda b: _key(b.name))), frozenset(names))
+
+    def render(self, active):
+        lines = ["本机 Bot"]
+        for index, bot in enumerate(self.choices, 1):
+            lines.append(f"{index}. {bot.name}" + (" ← 当前" if bot == active else ""))
+        if not active:
+            lines.append("当前 Bot 暂不可用")
+        if self.choices:
+            lines += [
+                "",
+                "发 /b 序号 或 /bot 名称，可接问题（序号 10 分钟有效）",
+                '例如 /b 2 总结一下，含空格用 /bot "工作 助手"',
+            ]
+        else:
+            lines.append("未找到可用的本机 Bot，请在 Orca 检查。")
+        return "\n".join(lines)
+
+    def select(self, text, shown):
+        first, *rest = text.split(None, 1)
+        if first.isdecimal():
+            if not shown or time.monotonic() - shown[0] >= MENU_TTL:
+                raise ValueError("请先发 /bot 查看列表，序号 10 分钟内有效。")
+            index = int(first) if len(first) <= 3 else 0
+            choices = shown[1].choices
+            if not 1 <= index <= len(choices):
+                raise ValueError("序号超出范围，请发 /bot 查看列表。")
+            bot = choices[index - 1]
+            if bot not in self.choices:
+                raise ValueError("Bot 列表已变化，请重新发 /bot 确认。")
+            return bot, rest[0] if rest else ""
+
+        invalid = 'Bot 名称不明确或不可用，请发 /bot 看序号，或用 /bot "完整名称"。'
+        if text[0] in "\"'“":
+            end = "”" if text[0] == "“" else text[0]
+            label, closed, tail = text[1:].partition(end)
+            if not closed or (tail and not tail[0].isspace()):
+                raise ValueError(invalid)
+            key = _key(label)
+        else:
+            # Match complete words only. A paused "Dev Ops" must never become
+            # a prompt beginning "Ops" for a different Bot called "Dev".
+            names = self.names | (shown[1].names if shown else frozenset())
+            candidates = [
+                (_key(text[:i]), text[i:])
+                for i in range(1, min(96, len(text)) + 1)
+                if not text[i - 1].isspace()
+                and (i == len(text) or text[i].isspace())
+                and _key(text[:i]) in names
+            ]
+            if len(candidates) != 1:
+                raise ValueError(invalid)
+            key, tail = candidates[0]
+        bot = next((b for b in self.choices if _key(b.name) == key), None)
+        if not bot:
+            raise ValueError(invalid)
+        if shown and any(_key(b.name) == key and b != bot for b in shown[1].choices):
+            raise ValueError("Bot 身份已变化，请重新发 /bot 确认。")
+        return bot, tail.strip()
+
+
+class BotSessions:
+    """Keep the original peer record intact. Other Bots have independent records
+    under their stable Orca IDs in the same atomic channel state file.
+    """
+
+    def __init__(self, path, raw, config):
+        self.path, self.config = path, config
+        if (raw is not None and not isinstance(raw, dict)) or (raw is None and path.exists()):
+            raise ValueError("Invalid bridge session state")
+        self.data = raw if raw is not None else {}
+        self.data.setdefault("peers", {})
+        self.routes = self.data.get("bot_routes", {})
+        if not isinstance(self.routes, dict):
+            raise TypeError("Invalid Bot routes")
+        for route in self.routes.values():
+            if not route["active"] or (
+                route["active"] != route["original"] and route["active"] not in route["others"]
+            ):
+                raise ValueError("Invalid active Bot")
+
+    def original(self, peer):
+        return peer not in self.routes or self.routes[peer]["active"] == self.routes[peer]["original"]
+
+    def active(self, peer, catalog):
+        route = self.routes.get(peer)
+        if self.original(peer):
+            wid = self.config["worktree_id"]
+            identity = route["original"] if route else self.config.get("bot_id")
+            return next(
+                (
+                    b
+                    for b in catalog.choices
+                    if b.worktree == wid
+                    and b.home == Path(self.config["bot_home"])
+                    and (b.id == identity if identity else b.name == self.config["bot_name"])
+                ),
+                None,
+            )
+        identity = route["active"]
+        wid = route["others"][identity]["worktree"]
+        return next((b for b in catalog.choices if b.id == identity and b.worktree == wid), None)
+
+    def settings(self, peer):
+        if self.original(peer):
+            return self.config
+        route = self.routes[peer]
+        record = route["others"][route["active"]]
+        return dict(
+            self.config,
+            default_model="default",
+            default_agent=record["agent"],
+            worktree_id=record["worktree"],
+        )
+
+    def peer(self, peer_id):
+        if self.original(peer_id):
+            states = self.data["peers"]
+            if peer_id not in states:
+                states[peer_id] = self.blank()
+                self.save()
+            state = states[peer_id]
+        else:
+            route = self.routes[peer_id]
+            state = route["others"][route["active"]]["state"]
+        for k, v in self.blank(original=self.original(peer_id)).items():
+            state.setdefault(k, v)
+        return state
+
+    def blank(self, *, original=True):
+        default = "default"
+        if original:
+            default = resolve(self.config.get("default_model", "default"), model_map(self.config)[1]).key
+        return dict(
+            active_model=default,
+            custom_specs={},
+            sessions={},
+            pending_handoff_from=None,
+            **{key: {} for key in self.cursor_fields},
+        )
+
+    def spec(self, state, cfg):
+        lookup = model_map(cfg)[1]
+        key = state.get("active_model") or cfg.get("default_model", "default")
+        spec = resolve(key, lookup)
+        if spec:
+            return spec
+        custom = state["custom_specs"].get(key)
+        if custom:
+            return ModelSpec(
+                key, custom["agent"], custom["model"], custom.get("effort"), custom.get("label", key)
+            )
+        return resolve(cfg.get("default_model", "default"), lookup)
+
+    def get_active_spec(self, peer_id):
+        return self.spec(self.peer(peer_id), self.settings(peer_id))
+
+    def set_active_spec(self, peer_id, spec):
+        state = self.peer(peer_id)
+        state["active_model"] = spec.key
+        if spec.key.lower() not in model_map(self.settings(peer_id))[1]:
+            state["custom_specs"][spec.key] = {
+                "agent": spec.agent,
+                "model": spec.model,
+                "effort": spec.effort,
+                "label": spec.label,
+            }
+        self.save()
+
+    def stage(self, peer, target, catalog):
+        """Prepare a detached record. No observable change during Orca calls."""
+
+        if peer in self.routes:
+            route = deepcopy(self.routes[peer])
+        else:
+            original = self.active(peer, catalog)
+            route = {"original": original.id if original else self.config.get("bot_id"), "others": {}}
+        route["active"] = target.id
+        if target.worktree == self.config["worktree_id"] or target.id == route["original"]:
+            if (
+                target.worktree != self.config["worktree_id"]
+                or target.home != Path(self.config["bot_home"])
+                or (route["original"] and target.id != route["original"])
+                or (not route["original"] and target.name != self.config["bot_name"])
+            ):
+                raise ValueError(UNAVAILABLE)
+            route["original"] = target.id
+            state = deepcopy(self.data["peers"].get(peer, self.blank()))
+            cfg = self.config
+        else:
+            record = route["others"].setdefault(
+                target.id,
+                {"worktree": target.worktree, "agent": target.agent, "state": self.blank(original=False)},
+            )
+            if record["worktree"] != target.worktree:
+                raise ValueError(UNAVAILABLE)
+            state = record["state"]
+            cfg = dict(self.config, default_agent=record["agent"], default_model="default")
+        for key, value in self.blank(original=target.id == route["original"]).items():
+            state.setdefault(key, value)
+        return route, state, self.spec(state, cfg)
+
+    def confirmed(self, peer):
+        # Persist a delivery barrier along with the new selection. If the
+        # confirmation was lost, even a restart must not silently redirect DMs.
+        route = self.routes.get(peer)
+        if route and route.pop("unconfirmed", False):
+            try:
+                self.save()
+            except BaseException:
+                route["unconfirmed"] = True
+                raise
+
+    def commit(self, peer, route, state):
+        peers = self.data["peers"]
+        old, previous = self.routes.get(peer), peers.get(peer)
+        self.data["bot_routes"] = self.routes
+        self.routes[peer] = route
+        if self.original(peer):
+            peers[peer] = state
+        elif peer not in peers:
+            peers[peer] = self.blank()
+        try:
+            self.save()
+        except BaseException:
+            for rows, value in ((self.routes, old), (peers, previous)):
+                if value is None:
+                    rows.pop(peer, None)
+                else:
+                    rows[peer] = value
+            if not self.routes:
+                self.data.pop("bot_routes", None)
+            raise
+
+
+@contextlib.contextmanager
+def use(bot):
+    token = current.set(bot)
+    try:
+        yield
+    finally:
+        current.reset(token)
+
+
+async def owns(cli, sid, *, check_missing=False):
+    """A global agent show alone is not evidence that this Bot owns the chat."""
+    bot = current.get()
+    if bot is None:
+        return True
+    result = await cli("bot", "chats", "--bot", bot.name, "--all")
+    data = result["result"]
+    if result.get("ok") is not True or data.get("truncated") or data.get("botId", bot.id) != bot.id:
+        raise ValueError(UNAVAILABLE)
+    rows = [row for row in data["chats"] if row.get("id") == sid]
+    if not rows and check_missing:
+        # A confirmed deletion permits a fresh chat. A live global session
+        # outside the Bot's chat list must never be reused or overwritten.
+        show = await cli("agent", "show", f"orca_session_id:{sid}", allow_error_json=True)
+        if _orca_error_code(show) in ORCA_MISSING_AGENT_CODES:
+            return False
+    if len(rows) != 1 or rows[0].get("botId", bot.id) != bot.id:
+        raise RouteError(UNAVAILABLE)
+    return not rows[0].get("closed")
+
+
+def command(text):
+    parts = (text or "").split(None, 1)
+    return parts[0].lower() if parts else ""
+
+
+class BotMenu:
+    def __init__(self, bridge, cli, native):
+        self.bridge, self.cli, self.native = bridge, cli, native
+        self.shown: dict[str, tuple[float, Catalog]] = {}
+        self.changing = set()
+        self.commands = Counter()
+        self.listing = set()
+        self.menus = {}
+        self.needs_model_menu = set()
+
+    @property
+    def store(self):
+        return self.bridge.store
+
+    def models(self, peer):
+        if peer not in self.menus:
+            cfg = self.store.settings(peer)
+            self.menus[peer] = ModelMenu(
+                self.bridge, self.cli, self.native, worktree(cfg["worktree_id"]), *model_map(cfg)
+            )
+        return self.menus[peer]
+
+    @contextlib.asynccontextmanager
+    async def scope(self, peer, *, verify_chat=False, manual=False, watcher=False):
+        if peer in self.changing:
+            raise RouteError(SWITCHING)
+        if self.store.routes.get(peer, {}).get("unconfirmed"):
+            raise RouteError(UNAVAILABLE)
+        if not watcher:
+            self.commands[peer] += 1
+        try:
+            if manual or (not self.bridge.config.get("worktree_id") and peer not in self.store.routes):
+                # Embedded controllers without a configured Orca workspace.
+                yield
+                return
+            try:
+                bot = self.store.active(peer, await Catalog.read(self.cli))
+                if bot is None:
+                    raise ValueError(UNAVAILABLE)
+                if verify_chat:
+                    spec = self.store.get_active_spec(peer)
+                    sid = self.store.peer(peer)["sessions"].get(spec.key)
+                    with use(bot):
+                        if sid and not await owns(self.cli, sid):
+                            raise RouteError(UNAVAILABLE)
+            except (OSError, RuntimeError, ValueError, KeyError, TypeError, AttributeError):
+                raise RouteError(UNAVAILABLE) from None
+            with use(bot):
+                yield
+        finally:
+            if not watcher:
+                self.commands[peer] -= 1
+
+    async def handle_command(self, event):
+        cmd = command(event.text)
+        scoped = {"/model", "/models", "/m", "/new", "/reset", "/status", "/clear", "/compact"}
+        if cmd in scoped and not event.media_paths:
+            async with self.scope(event.chat_id, verify_chat=cmd not in {"/new", "/reset"}):
+                return await self.bridge._try_handle_slash_command(event)
+        return await self.bridge._try_handle_slash_command(event)
+
+    async def receive(self, event, send):
+        """Reserve slash commands before scheduling them. A switch is a barrier
+        in each transport's ordered inbound stream, never a normal interruption.
+        """
+        peer = event.chat_id
+        cmd = command(event.text)
+        if peer in self.changing:
+            await send(peer, SWITCHING)
+        elif cmd in {"/bot", "/b"}:
+            await self.bridge._handle_message(event)
+        elif cmd.startswith("/") and not event.media_paths:
+            self.commands[peer] += 1
+            task = asyncio.create_task(self.bridge._handle_message(event))
+            self.bridge._track_turn_task(task)
+
+            def release(_):
+                self.commands[peer] -= 1
+
+            task.add_done_callback(release)
+        else:
+            await self.bridge._handle_message(event)
+
+    async def handle(self, event, send):
+        peer = event.chat_id
+        args = event.text.strip().split(None, 1)
+        if event.media_paths:
+            await send(peer, "切换 Bot 请单独发文字，附件未转发。")
+            return
+        if len(args) == 1:
+            if peer in self.listing or peer in self.changing:
+                await send(peer, BUSY)
+                return
+            self.listing.add(peer)
+            try:
+                try:
+                    catalog = await Catalog.read(self.cli)
+                    active = self.store.active(peer, catalog)
+                    menu = catalog.render(active)
+                except (OSError, RuntimeError, ValueError, KeyError, TypeError, AttributeError):
+                    await send(peer, UNAVAILABLE)
+                    return
+                await send(peer, menu)
+                self.shown[peer] = (time.monotonic(), catalog)
+                if active:
+                    self.store.confirmed(peer)
+            finally:
+                self.listing.discard(peer)
+            return
+
+        app = self.bridge
+        if (
+            peer in self.changing
+            or peer in self.listing
+            or self.commands[peer]
+            or app._debounce_batches.get(peer)
+            or peer in app._foreground
+            or peer in app._busy_peers
+            or any(p == peer and not task.done() for (p, _), task in app._interrupt_tasks.items())
+            or any(
+                p == peer and turn.dispatch and not turn.dispatch.done()
+                for (p, _), turn in app._pending_orca.items()
+            )
+        ):
+            await send(peer, BUSY)
+            return
+        self.changing.add(peer)
+        try:
+            # The watcher also holds this lock through the last outbound segment.
+            async with app._peer_lock(peer):
+                try:
+                    catalog = await Catalog.read(self.cli)
+                except (OSError, RuntimeError, ValueError, KeyError, TypeError, AttributeError):
+                    await send(peer, UNAVAILABLE)
+                    return
+                try:
+                    target, prompt = catalog.select(args[1], self.shown.get(peer))
+                except ValueError as error:
+                    await send(peer, str(error))
+                    return
+                changed = target != self.store.active(peer, catalog)
+                try:
+                    route, state, spec = self.store.stage(peer, target, catalog)
+                    with use(target):
+                        sid = state["sessions"].get(spec.key)
+                        if not sid or not await app._session_is_alive(sid):
+                            sid = await app._create_session(spec)
+                            state["sessions"][spec.key] = sid
+                            state["pending_handoff_from"] = None
+                    # Launch and rename can be slow. Revalidate the exact same
+                    # Bot before committing, even for a switch without text.
+                    if target not in (await Catalog.read(self.cli)).choices:
+                        raise RouteError(UNAVAILABLE)
+                    if app._stopping:
+                        return
+                    if changed:
+                        route["unconfirmed"] = True
+                    self.store.commit(peer, route, state)
+                except (OSError, RuntimeError, ValueError, KeyError, TypeError, AttributeError):
+                    await send(peer, "无法切换 Bot，已保留原选择，首句未发送。请发 /bot 重试。")
+                    return
+                if changed:
+                    self.menus.pop(peer, None)
+                    self.needs_model_menu.add(peer)
+                    app._reset_bot_cache(peer)
+                verb = "已切换到" if changed else "当前已是"
+                await send(peer, f"{verb} {target.name} · {spec.label}（{spec.agent}）")
+                self.store.confirmed(peer)
+                if prompt:
+                    await app._enqueue_turn(replace(event, text=prompt), interrupt=False)
+        finally:
+            self.changing.discard(peer)

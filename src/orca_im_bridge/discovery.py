@@ -102,6 +102,7 @@ def discover(bot=None, cwd=None):
         slug = "bot-" + hashlib.sha256(str(home).encode()).hexdigest()[:12]
     return dict(
         bot_name=selected["name"],
+        bot_id=selected.get("id"),
         bot_slug=slug,
         bot_home=str(home),
         worktree_id=homes[0]["worktreeId"],

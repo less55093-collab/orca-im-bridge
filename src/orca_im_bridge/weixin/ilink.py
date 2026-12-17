@@ -800,6 +800,7 @@ class WeixinILinkClient:
         self.token_store = ContextTokenStore(accounts_dir)
         self.typing_cache = TypingTicketCache()
         self._quotes = _QuoteCache()
+        self._scoped_quotes = False
         self.dedup = MessageDeduplicator()
         self._fallback = MessageDeduplicator(7)
         self._incoming = asyncio.Lock()
@@ -1007,6 +1008,12 @@ class WeixinILinkClient:
             logger.warning("Failed to download inbound %s: %s", item_key, exc)
             return None, mime
 
+    def isolate_quotes(self):
+        # After a Bot change the phone may still quote a message from any
+        # previous Bot. Only IDs observed since the switch can supply context.
+        self._quotes.clear()
+        self._scoped_quotes = True
+
     async def _handle_raw_message(self, message):
         # One allowed sender. Preserve arrival order across slow CDN downloads.
         async with self._incoming:
@@ -1045,6 +1052,18 @@ class WeixinILinkClient:
                     return None
                 return self._quotes.get(scope, *reference_ids)
 
+            if self._scoped_quotes:
+                # Drop unverified inline titles, nested text and referenced
+                # media before either quote extraction or CDN download.
+                scoped = []
+                for item in item_list:
+                    ref = item.get("ref_msg")
+                    if isinstance(ref, dict):
+                        source = ref.get("message_item")
+                        mid = source.get("msg_id") if isinstance(source, dict) else None
+                        item = dict(item, ref_msg={"svr_id": ref.get("svr_id"), "message_item": {"msg_id": mid}})
+                    scoped.append(item)
+                item_list = scoped
             text = _extract_text(item_list, lookup)
             if text and not dedup_id and not any(it.get("type") in MEDIA_ITEM_TYPES for it in item_list):
                 if self._fallback.is_duplicate(f"content:{sender_id}:{hashlib.md5(text.encode()).hexdigest()}"):

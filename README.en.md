@@ -112,6 +112,9 @@ Alternatively use `--app-secret-env VARIABLE_NAME` or `--app-secret-file /secure
 | DM on either channel | Effect |
 |---|---|
 | `/help` | Show phone commands |
+| `/bot` or `/b` | Refresh available local Bots. An arrow marks the current one |
+| `/bot 2 [prompt]` or `/b 2` | Pick from the last delivered menu in this DM, e.g. `/b 2 Summarize today` |
+| `/bot name [prompt]` | Select by name. Quote spaces, numeric names or ambiguous prefixes, e.g. `/bot "Work Helper" Hello` |
 | `/model` or `/m` | Refresh the numbered shortlist by installed agent and see the current model |
 | `/model 2 [prompt]` or `/m 2` | Select the second entry. Numbers follow the last menu in this DM for 10 minutes |
 | `/model codex [prompt]` | Switch by preset or alias, reusing a chat with recent context |
@@ -121,7 +124,11 @@ Alternatively use `--app-secret-env VARIABLE_NAME` or `--app-secret-file /secure
 | `/clear` | Clear context while keeping logical ID and model. Disk history remains |
 | `/status` | Inspect chat and activity |
 
-On a fresh start, selecting a number before viewing a menu uses the live catalog. Send `/model` first to confirm the order. An agent without a model catalog may only offer its default. New QQ installations send a quick guide on the bound owner's first DM.
+**Switching Bots.** The bound owner can use local Bots and their tools with the signed-in Orca user's permissions. The menu requires a unique local Bot home. View `/bot` before using numbers. They expire after 10 minutes and on restart. A bare number is a chat message. Wait for pending turns and commands to finish, switch with text alone and wait for confirmation before sending files. Refresh if discovery fails or a Bot is paused or replaced. If switch confirmation fails, forwarding pauses until you check the selection with `/bot`.
+
+Each DM on WeChat and QQ keeps its own selection across restarts. The original Bot keeps existing chats and models. Another Bot starts a separate chat with its default agent on first use. Switching back resumes its chat. Model handoff stays within one Bot. Refresh `/model` after switching before using model numbers. Only the selected chat is watched. After a switch, WeChat only includes quoted text verified since the switch. Resend quoted attachments directly. The account, service, installed Skill and data directory stay in place. Desktop `--bot` still locates the installation. Running status, model changes, compact and clear target the Bot selected in that DM.
+
+**Model numbers.** On a fresh start, selecting a model number before viewing the model menu uses the live catalog. Send `/model` first to confirm the order. An agent without a model catalog may only offer its default. New QQ installations send a quick guide on the bound owner's first DM.
 
 ```sh
 orca-im weixin status

@@ -71,6 +71,8 @@ class BridgeTests(unittest.IsolatedAsyncioTestCase):
         self.temp = tempfile.TemporaryDirectory()
         self.bridge = object.__new__(bridge.OrcaWeixinBridge)
         self.bridge.store = bridge.SessionStore(Path(self.temp.name) / "sessions.json")
+        self.bridge.config = {}
+        self.bridge.bots = bridge.bots.BotMenu(self.bridge, bridge.run_orca_json, bridge.run_orca_native_json)
         self.bridge.wx = FakeWeixin()
         self.bridge._recent_manual_hashes = {}
         self.bridge._attachment_delivery = {}

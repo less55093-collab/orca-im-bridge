@@ -272,7 +272,7 @@ class Setup(unittest.TestCase):
 
         async def launch(key):
             with patch.object(
-                bridge, "run_orca_json", return_value={"result": {"outcome": {"sessionId": "demo"}}}
+                bridge, "run_orca_json", return_value={"ok": True, "result": {"outcome": {"sessionId": "demo"}}}
             ) as call:
                 await bridge.OrcaWeixinBridge._create_session(None, bridge.resolve_model_spec(key))
                 return call.await_args_list[0].args
