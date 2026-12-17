@@ -118,7 +118,7 @@ orca-im setup qq --app-id 'APP_ID' --prompt-secret --openid 'OWNER_OPENID' --ins
 | `/model` 或 `/m` | 查看当前模型，按已安装的智能体刷新精选列表 |
 | `/model 2 [问题]` 或 `/m 2` | 切到第 2 项。按这条私聊里上次看到的序号选择，10 分钟内有效 |
 | `/model codex [问题]` | 用预设或别名切换，复用已有会话并带上近期上下文 |
-| `/model agent:model[:effort]` | 按智能体、模型和可选等级直切。模型 ID 本身含冒号时，请使用列表序号或预设名 |
+| `/model agent:model[:effort]` | 按智能体、模型和可选等级直切。模型 ID 含冒号、方括号等符号时，请使用列表序号或预设名 |
 | `/new [序号或名称] [首句]` | 新建空白会话 |
 | `/compact [重点]` | 请求压缩，支持程度取决于 Agent |
 | `/clear` | 清上下文，保留逻辑会话 ID 和模型，不删除磁盘历史 |
@@ -154,7 +154,7 @@ orca-im service status weixin
 
 ## 配置、边界与验证
 
-`default` 使用探测到的 Bot Agent，启动时省略 `--model`。`claude`、`codex`、`gemini` 是示例预设，实际可用性取决于安装。编辑 `config.json` 时保留其余字段，重启后生效。`default_model` 用于没有已存选择的新会话，`default` 为保留键。以下为配置片段。
+`default` 使用探测到的 Bot Agent，启动时省略 `--model`。`claude`、`codex`、`gemini` 是示例预设，实际可用性取决于安装。编辑 `config.json` 时保留其余字段，重启后生效。`default_model` 用于没有已存选择的新会话，`default` 为保留键。预设的 `model` 使用 Orca 给出的完整 ID，保留窗口后缀、大小写等信息。例如 `sonnet[1m]` 与 `sonnet` 需要分别核验。以下为配置片段。
 
 ```json
 {

@@ -8,7 +8,7 @@ import time
 from collections import Counter
 from dataclasses import dataclass, replace
 
-from .config import ModelSpec, deadline, id_token, model_id, resolve
+from .config import ModelSpec, deadline, effort_id, id_token, model_id, resolve
 from .delivery import deliver_menu
 from .orca import ORCA_MISSING_AGENT_CODES, _orca_error_code
 
@@ -28,7 +28,7 @@ HELP = """可以直接发消息、图片或文件。
 /model 序号 或 /model 名称 切换，后面可接问题
 例如 /m 2 帮我总结一下
 /model agent:model[:effort] 按智能体、模型和可选等级切换
-模型 ID 自带冒号时，请用序号或预设名
+模型 ID 自带冒号、方括号等符号时，请用序号或预设名
 /new [序号或名称] [首句] 开新对话
 /compact [说明] 压缩上下文，部分智能体支持附加说明
 /clear 清空上下文，保留模型和会话 ID
@@ -51,7 +51,18 @@ def _label(value, fallback):
 
 
 def _title(spec, row):
-    name = _label(row.get("label"), spec.model or "默认模型")
+    # Orca display labels may omit a window qualifier. Keep it visible even
+    # if a long label is shortened. Identity always uses the unmodified ID.
+    pattern = r"\[[0-9]+[kKmM]\]$"
+    window = re.search(pattern, row.get("resolvedModel") or "") or re.search(pattern, spec.model)
+    if window:
+        suffix = window[0]
+        label = row.get("label")
+        if isinstance(label, str):
+            label = label.removesuffix(suffix)
+        name = _label(label, spec.model.removesuffix(suffix)) + suffix
+    else:
+        name = _label(row.get("label"), spec.model or "默认模型")
     effort = spec.effort
     if effort:
         level = "XHigh" if effort.casefold() == "xhigh" else _label(effort, "")[:12].capitalize()
@@ -103,6 +114,7 @@ async def verify_model(cli, native, worktree, sid, pane, spec, saved, choice=Non
     Persist only identities. Never authorize a different live model because
     the same logical chat, native pane or agent happened to survive.
     """
+    spec.validate_target()
     request = [spec.agent, spec.model, spec.effort]
     if saved and saved["request"] != request:
         raise ValueError("Model preset changed")
@@ -124,7 +136,7 @@ async def verify_model(cli, native, worktree, sid, pane, spec, saved, choice=Non
         model = None
     if live.get("agent", spec.agent) != spec.agent or (model is not None and not model_id(model)):
         raise ValueError("Unconfirmed agent or model")
-    if effort not in (None, "") and not id_token(effort):
+    if effort not in (None, "") and not effort_id(effort):
         raise ValueError("Invalid live effort")
     if saved and saved["model"] and model != saved["model"]:
         raise ValueError("Live model changed")
@@ -179,7 +191,7 @@ async def _current(bridge, cli, native, active, sid):
                     place = (target.get("places") or [{}])[0]
                     agent = id_token(place.get("agent")) or active.agent
                     return replace(
-                        active, agent=agent, model=model, effort=id_token(current.get("effort")) or None
+                        active, agent=agent, model=model, effort=effort_id(current.get("effort")) or None
                     )
         except Exception:
             # Unknown session state must not prevent switching away from it.
@@ -235,6 +247,7 @@ async def _catalog(cli, worktree, active):
                         row for row in rows
                         if isinstance(row, dict) and model_id(row.get("id")) and ids[row["id"]] == 1
                         and (row.get("resolvedModel") is None or model_id(row["resolvedModel"]))
+                        and (row.get("defaultEffort") in (None, "") or effort_id(row["defaultEffort"]))
                         and row.get("available") is not False and row.get("enabled") is not False
                     ]
                     return valid, not valid
@@ -265,10 +278,10 @@ def _selection(agent, model, effort, presets):
     for spec in presets:
         if (spec.agent, spec.model, spec.effort) == (agent, model, effort):
             return spec
-    # Internal keys for opaque IDs must never parse as agent:model:effort.
-    # Neither a command token nor a model ID can contain a double colon.
-    # The existing "agent:" key still means launch with no --model.
-    separator = "::" if ":" in model else ":"
+    # Keep existing keys stable. Non-command IDs are restored from the
+    # structured saved spec, never by teaching the phone new syntax.
+    opaque = (model and not id_token(model)) or (effort and not id_token(effort))
+    separator = "::" if opaque else ":"
     key = f"{agent}{separator}{model}" + (f"{separator}{effort}" if effort else "")
     return ModelSpec(key, agent, model, effort, model or f"{agent} 默认模型")
 
@@ -287,7 +300,7 @@ def _group(agent, rows, current, presets):
         identity = model_id(row.get("resolvedModel")) or model
         if identity not in entries:
             # Pin any advertised launch default to the effort in this menu.
-            level = effort or id_token(row.get("defaultEffort")) or None
+            level = effort or effort_id(row.get("defaultEffort")) or None
             spec = _selection(agent, model, level, presets)
             entries[identity] = (spec, _title(spec, row))
 

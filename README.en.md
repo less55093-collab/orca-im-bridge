@@ -118,7 +118,7 @@ Alternatively use `--app-secret-env VARIABLE_NAME` or `--app-secret-file /secure
 | `/model` or `/m` | Refresh the numbered shortlist by installed agent and see the current model |
 | `/model 2 [prompt]` or `/m 2` | Select the second entry. Numbers follow the last menu in this DM for 10 minutes |
 | `/model codex [prompt]` | Switch by preset or alias, reusing a chat with recent context |
-| `/model agent:model[:effort]` | Select an agent, model and optional effort. For a model ID containing a colon, use the menu number or a preset name |
+| `/model agent:model[:effort]` | Select an agent, model and optional effort. For IDs with colons, brackets or other special characters, use the menu number or a preset name |
 | `/new [number or name] [prompt]` | Start a fresh conversation |
 | `/compact [focus]` | Request compaction where supported |
 | `/clear` | Clear context while keeping logical ID and model. Disk history remains |
@@ -154,7 +154,7 @@ orca-im service status weixin
 
 ## Configuration, security and verification
 
-`default` launches the discovered Agent without `--model`. The example `claude`, `codex` and `gemini` presets depend on your installation. Edit only the relevant fields in `config.json` and restart. `default_model` applies when no selection has been saved. The key `default` is reserved. Example fragment:
+`default` launches the discovered Agent without `--model`. The example `claude`, `codex` and `gemini` presets depend on your installation. Edit only the relevant fields in `config.json` and restart. `default_model` applies when no selection has been saved. The key `default` is reserved. Set `model` to the full ID supplied by Orca, including capitalization and any context window suffix. The bridge checks `sonnet[1m]` and `sonnet` separately. The following example defines a preset.
 
 ```json
 {

@@ -76,7 +76,7 @@ def configure(config):
     OWNER_NAME = config.get("owner_name", "主人")
     WORKTREE_ID = config["worktree_id"]
     ORCA_BIN = config["orca_bin"]
-    MODEL_PRESETS, _PRESET_MAP = model_map(config)
+    MODEL_PRESETS, _PRESET_MAP = model_map(config, stored=True)
     DEFAULT_MODEL_KEY = resolve(config.get("default_model", "default"), _PRESET_MAP).key
 
 
@@ -422,6 +422,7 @@ class OrcaQQBridge:
         return "\n".join(lines)
 
     async def _create_session(self, spec: ModelSpec) -> str:
+        spec.validate_target()
         cmd = [
             "agent",
             "launch",
@@ -478,7 +479,7 @@ class OrcaQQBridge:
             task.cancel()
 
     async def _switch_model(self, peer_id: str, spec: ModelSpec, *, force_new=False, choice=None):
-        self.bots.guard_model_change(peer_id)
+        self.bots.guard_model_change(peer_id, spec)
         if (
             not force_new
             and spec.key == self.store.get_active_spec(peer_id).key

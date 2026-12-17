@@ -13,7 +13,7 @@ from copy import deepcopy
 from dataclasses import dataclass, replace
 from pathlib import Path
 
-from .config import ModelSpec, model_id, model_map, resolve
+from .config import ModelSpec, id_token, model_id, model_map, resolve
 from .delivery import deliver_menu
 from .discovery import local_host
 from .mobile import MENU_TTL, ModelMenu, verify_model
@@ -333,7 +333,9 @@ class BotSessions:
     def blank(self, *, original=True):
         default = "default"
         if original:
-            default = resolve(self.config.get("default_model", "default"), model_map(self.config)[1]).key
+            default = resolve(
+                self.config.get("default_model", "default"), model_map(self.config, stored=True)[1]
+            ).key
         return dict(
             active_model=default,
             custom_specs={},
@@ -343,7 +345,7 @@ class BotSessions:
         )
 
     def spec(self, state, cfg):
-        lookup = model_map(cfg)[1]
+        lookup = model_map(cfg, stored=True)[1]
         key = state.get("active_model") or cfg.get("default_model", "default")
         spec = resolve(key, lookup)
         if spec:
@@ -372,7 +374,7 @@ class BotSessions:
     def set_active_spec(self, peer_id, spec):
         state = self.peer(peer_id)
         state["active_model"] = spec.key
-        if spec.key.lower() not in model_map(self.settings(peer_id))[1]:
+        if spec.key.lower() not in model_map(self.settings(peer_id), stored=True)[1]:
             state["custom_specs"][spec.key] = {
                 "agent": spec.agent,
                 "model": spec.model,
@@ -626,7 +628,12 @@ class BotMenu:
             self.invalidate_models(peer)
         if peer not in self.menus:
             self.menus[peer] = ModelMenu(
-                self.bridge, self.cli, self.native, worktree(cfg["worktree_id"]), *model_map(cfg), bot=bot
+                self.bridge,
+                self.cli,
+                self.native,
+                worktree(cfg["worktree_id"]),
+                *model_map(cfg, stored=True),
+                bot=bot,
             )
         return self.menus[peer]
 
@@ -987,7 +994,13 @@ class BotMenu:
         await self.check_active(peer, spec, sid, choice=choice)
         return sid
 
-    def guard_model_change(self, peer):
+    def guard_model_change(self, peer, spec):
+        # A legacy preset may be safe to retain but unsupported for execution.
+        # Reject it before it can interrupt a running turn.
+        try:
+            spec.validate_target()
+        except ValueError:
+            raise ModelConflict(MODEL_REFUSED) from None
         batch = self.bridge._debounce_batches.get(peer, [])
         foreground = self.bridge._foreground.get(peer)
         if foreground:
@@ -1073,7 +1086,7 @@ class BotMenu:
     def pending_hint(self, peer, sid):
         state = self.store.peer(peer)
         keys = [key for key, value in state["sessions"].items() if value == sid]
-        lookup = model_map(self.store.settings(peer))[1]
+        lookup = model_map(self.store.settings(peer), stored=True)[1]
         # Never suggest a bare /new for a different model. Numeric preset
         # names could be interpreted as a menu position; prefer a safe alias.
         for key in keys:
@@ -1086,7 +1099,8 @@ class BotMenu:
                 return PENDING
             custom = state["custom_specs"].get(key, {})
             model = model_id(custom.get("model"))
-            if ":" in model:
+            effort = custom.get("effort")
+            if model and (not id_token(model) or (effort and not id_token(effort))):
                 # The internal key is deliberately not a phone command.
                 return f"模型 {model} 的上一轮尚未确认结束。请稍后重试，或发 /model 核对后用 /new 序号 另开会话。"
         return "旧模型的上一轮尚未确认结束。请先在 Orca 核实原会话已结束并恢复相应模型预设，再重试切换。"

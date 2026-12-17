@@ -32,15 +32,38 @@ except ImportError:  # Python 3.10
 
 
 def id_token(value):
-    """A single command component, agent ID or effort, without separators."""
+    """A single phone command component or agent ID, without separators."""
     return value if isinstance(value, str) and re.fullmatch(r"[\w][\w./+-]{0,199}", value) else ""
 
 
-def model_id(value):
-    """A complete model ID from Orca or a preset. Preserve every component."""
-    if not isinstance(value, str) or not 1 <= len(value) <= 200:
+# AgentSessionExecutionOptionsSchema bounds strings in UTF-16 code units.
+MODEL_UNITS = 256
+EFFORT_UNITS = 64
+
+
+def _option(value, limit):
+    """Treat a provider option as a single opaque argument, never as syntax."""
+    if (
+        not isinstance(value, str)
+        or not 1 <= len(value) <= limit
+        or not value.isprintable()
+        or len(value.encode("utf-16-le")) > 2 * limit
+        # Reject empty/option-like fields, shell syntax (including .cmd shims)
+        # and file tags. Do not trim, split off qualifiers or fold case.
+        or re.search(r"(?:^|:)(?:$|[-: ])| (?:$|[:-])", value)
+        or re.search(r"""[\\'"$\x60;&|<>^%!()*?]|\[(?:WX|QQ)_FILE:|←\s*当前""", value)
+    ):
         return ""
-    return value if re.fullmatch(r"[\w][\w./+-]*(?::[\w][\w./+-]*)*", value) else ""
+    return value
+
+
+def model_id(value):
+    """Full catalog/RPC ID, including provider and context-window qualifiers."""
+    return _option(value, MODEL_UNITS)
+
+
+def effort_id(value):
+    return _option(value, EFFORT_UNITS)
 
 
 @dataclass(frozen=True)
@@ -52,10 +75,13 @@ class ModelSpec:
     label: str = ""
     aliases: tuple[str, ...] = ()
 
-    def __post_init__(self):
+    def validate_target(self):
+        """Apply execution constraints only to a selected preset or saved chat."""
+        if not id_token(self.agent):
+            raise ValueError("Invalid agent")
         if self.model != "" and not model_id(self.model):
             raise ValueError("Invalid model ID")
-        if self.effort not in (None, "") and not id_token(self.effort):
+        if self.effort not in (None, "") and (not self.model or not effort_id(self.effort)):
             raise ValueError("Invalid effort")
 
 
@@ -82,11 +108,18 @@ def resolve(raw, presets):
     return None
 
 
-def model_map(cfg):
+def model_map(cfg, *, stored=False):
+    # Keep the standalone preset builder's 200-character input bound. When
+    # reading existing channels, accept the full size of an Orca model ID.
+    limit = MODEL_UNITS if stored else 200
     specs = [ModelSpec("default", cfg["default_agent"], label="Bot default")]
     for row in cfg.get("models", [{"key": a, "agent": a} for a in ("claude", "codex", "gemini")]):
         key = row["key"]
         model, effort = row.get("model"), row.get("effort")
+        if model not in (None, "") and not _option(model, limit):
+            raise ValueError("Invalid model ID")
+        if effort not in (None, "") and not _option(effort, 200):
+            raise ValueError("Invalid effort")
         if effort and not model:
             raise ValueError("effort requires model")
         specs.append(
@@ -101,6 +134,8 @@ def model_map(cfg):
         )
     lookup = {}
     for spec in specs:
+        if not _option(spec.agent, 200):
+            raise ValueError("Invalid agent")
         for name in (spec.key, *spec.aliases):
             if not re.fullmatch(r"[\w.-]+", name) or name.lower() in lookup:
                 raise ValueError("Invalid or duplicate preset or alias")
@@ -161,5 +196,5 @@ def load(path, channel, *, env=True):
         for key in ("owner_name", "default_agent", "default_model", "orca_bin"):
             if value := os.getenv("ORCA_IM_" + key.upper()):
                 cfg[key] = value
-    model_map(cfg)
+    model_map(cfg, stored=True)
     return cfg
