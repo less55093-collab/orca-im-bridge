@@ -21,6 +21,7 @@ from .orca import ORCA_MISSING_AGENT_CODES, _orca_error_code
 
 UNAVAILABLE = "无法确认本机 Bot，请发 /bot 刷新后重试。"
 PENDING = "上一轮尚未确认结束。请稍后重试，或用 /new 另开会话后再切换。"
+RESTORE = "原 Bot 暂不可用或无法核实归属。请先在 Orca 恢复原 Bot，核对工作区后发 /bot 重试。"
 BUSY = "还有消息或指令正在处理，请等回复完成后再切换 Bot。"
 SWITCHING = "正在切换 Bot，这条消息未发送，请确认当前 Bot 后重发。"
 
@@ -120,6 +121,7 @@ class Catalog:
     choices: tuple[Bot, ...]
     # Keep even unavailable names as ambiguity guards, never as menu entries.
     names: frozenset[str]
+    ambiguous: frozenset[str]
 
     @classmethod
     async def read(cls, cli):
@@ -173,8 +175,16 @@ class Catalog:
             ):
                 continue
             choices.append(Bot(identity, label, agent, wid, path))
-        aliases = frozenset(_key(label) for r in rows for label in (r["name"], display_name(r["name"])))
-        return cls(tuple(sorted(choices, key=lambda b: (_key(b.name), b.name))), aliases)
+        # Count each local Bot once per spelling, including paused or otherwise
+        # unavailable Bots. A literal escape may be another Bot's display name.
+        spellings = Counter(
+            label for row in rows for label in {row["name"].casefold(), display_name(row["name"]).casefold()}
+        )
+        return cls(
+            tuple(sorted(choices, key=lambda b: (_key(b.name), b.name))),
+            frozenset(_key(label) for label in spellings),
+            frozenset(label for label, count in spellings.items() if count > 1),
+        )
 
     def render(self, active):
         lines = ["本机 Bot"]
@@ -226,6 +236,8 @@ class Catalog:
             if len(candidates) != 1:
                 raise ValueError(invalid)
             label, tail = candidates[0]
+        if label.casefold() in self.ambiguous or (shown and label.casefold() in shown[1].ambiguous):
+            raise ValueError("名称与其他本机 Bot 的显示名重合，请发 /bot 查看列表后按序号选择。")
         matches = [b for b in self.choices if _name_matches(b, label)]
         if len(matches) != 1:
             raise ValueError(invalid)
@@ -473,7 +485,7 @@ def use(bot):
         current.reset(token)
 
 
-async def owns(cli, sid, *, check_missing=False):
+async def owns(cli, sid, *, check_missing=False, expected_agent=None):
     """A global agent show alone is not evidence that this Bot owns the chat."""
     bot = current.get()
     if bot is None:
@@ -500,6 +512,10 @@ async def owns(cli, sid, *, check_missing=False):
     if show.get("ok") is not True or target.get("kind") != "chat" or target.get("orcaSessionId") != sid:
         raise RouteError(UNAVAILABLE)
     verify_places(target)
+    if expected_agent and any(
+        row.get("agent") and row["agent"] != expected_agent for row in target.get("places") or []
+    ):
+        return False
     return not target.get("closed")
 
 
@@ -569,7 +585,9 @@ class BotMenu:
         self.commands = Counter()
         self.listing = set()
         self.menus = {}
-        self.needs_model_menu = set()
+        # Only a genuinely new DM may select an unseen live model number.
+        # No mapping survives restart, even when the selected chat survives.
+        self.require_model_receipt = set(self.store.data["peers"])
 
     @property
     def store(self):
@@ -577,11 +595,85 @@ class BotMenu:
 
     def models(self, peer):
         cfg = self.store.settings(peer)
-        if peer not in self.menus or self.menus[peer].lookup["default"].agent != cfg["default_agent"]:
+        old = self.menus.get(peer)
+        bot = current.get()
+        if old and (
+            old.lookup["default"].agent != cfg["default_agent"] or (bot is not None and old.bot != bot)
+        ):
+            self.invalidate_models(peer)
+        if peer not in self.menus:
             self.menus[peer] = ModelMenu(
-                self.bridge, self.cli, self.native, worktree(cfg["worktree_id"]), *model_map(cfg)
+                self.bridge, self.cli, self.native, worktree(cfg["worktree_id"]), *model_map(cfg), bot=bot
             )
         return self.menus[peer]
+
+    def invalidate_models(self, peer):
+        self.menus.pop(peer, None)
+        self.require_model_receipt.add(peer)
+
+    def record_default(self, peer, spec):
+        if spec.key == "default" and self.store.settings(peer)["default_agent"] != spec.agent:
+            self.invalidate_models(peer)
+        self.store.record_default(peer, spec)
+
+    async def show_models(self, peer, send):
+        self.require_model_receipt.add(peer)
+        await self.models(peer).show(peer, send)
+
+    def pending_custom(self, peer, key):
+        # An agent-only menu choice has no model ID and is stored as "agent:".
+        # /new may name that exact pending choice even when it is not a preset.
+        if not re.fullmatch(r"[\w][\w./+-]{0,199}:", key):
+            return None
+        state = self.store.peer(peer)
+        sid = state["sessions"].get(key)
+        if not sid or sid not in state.get("pending_operations", {}):
+            return None
+        spec = state["custom_specs"].get(key)
+        if spec and spec.get("agent") == key[:-1] and not spec.get("model") and not spec.get("effort"):
+            return ModelSpec(key, key[:-1], label=key[:-1] + " 默认模型")
+        return None
+
+    async def select_model(self, event, token, send, *, force_new):
+        peer = event.chat_id
+        if force_new and (pending := self.pending_custom(peer, token)):
+            return pending, None
+        stamp = event.arrival or self.arrival(peer)
+        menu = self.models(peer)
+        # Rebuilding for a changed agent must never enable first-use fallback.
+        return await menu.select(
+            peer,
+            token,
+            send,
+            force_new=force_new,
+            expected=stamp.model_menu,
+            allow_first=peer not in self.require_model_receipt and not stamp.model_incomplete,
+        )
+
+    def model_prompt(self, event, parts, spec, sid, choice):
+        if not choice or not current.get():
+            return replace(event, text=parts[2].strip())
+        if not sid:
+            raise RouteError("会话尚未就绪，请重新发 /model 刷新序号。")
+        return replace(event, text=parts[2].strip(), pinned=(current.get(), spec.key, sid, choice))
+
+    async def verify_numbered(self, peer, batch, sid, native_sid):
+        # Recheck after debounce and native resolution, before any cancellation,
+        # history read or context handoff. A provider may resolve model aliases.
+        choices = [pin[3] for event in batch if (pin := getattr(event, "pinned", None)) and len(pin) == 4]
+        if not any(choice.spec.model for choice in choices):
+            return
+        try:
+            options = await self.native("agentSession.options", {"sessionId": native_sid}, timeout=5)
+            live = options.get("current") or {}
+            if options.get("ok") is not False and all(
+                choice.matches(sid, live.get("model"), live.get("effort")) for choice in choices
+            ):
+                return
+        except (OSError, RuntimeError, ValueError, KeyError, TypeError, AttributeError):
+            pass
+        self.invalidate_models(peer)
+        raise RouteError("无法核实模型，首句未发送。请重新发 /model 刷新序号。")
 
     @contextlib.asynccontextmanager
     async def scope(self, peer, *, verify_chat=False, manual=False, watcher=False):
@@ -599,6 +691,8 @@ class BotMenu:
             try:
                 bot = self.store.active(peer, await Catalog.read(self.cli))
                 if bot is None:
+                    if peer in self.store.data["peers"] and self.store.peer(peer).get("pending_operations"):
+                        raise RouteError(RESTORE)
                     raise ValueError(UNAVAILABLE)
                 if verify_chat:
                     spec = self.store.get_active_spec(peer)
@@ -747,7 +841,7 @@ class BotMenu:
         if foreground:
             batch = [*batch, *foreground[0].batch]
         if any(getattr(event, "pinned", None) for event in batch):
-            raise RouteError("切换 Bot 时的首句仍在处理，请等回复后再切换模型。")
+            raise RouteError("首句仍在处理，请等回复后再切换模型。")
 
     async def session_for(self, peer, batch):
         # A following /new or a closed pane must not redirect an acknowledged
@@ -762,7 +856,17 @@ class BotMenu:
             return await self.bridge.ensure_peer_session(peer)
         spec = self.store.get_active_spec(peer)
         sid = self.store.peer(peer)["sessions"].get(spec.key)
-        if pin != (current.get(), spec.key, sid) or not await owns(self.cli, sid):
+        if len(pin) == 4:
+            if (
+                pin[:3] != (current.get(), spec.key, sid)
+                or pin[3].spec.agent != spec.agent
+                or not await owns(self.cli, sid, expected_agent=spec.agent)
+            ):
+                self.invalidate_models(peer)
+                raise RouteError("模型会话已变化，首句未发送。请重新发 /model 刷新序号。")
+            if not await self.recovered(peer, current.get(), sid):
+                raise RouteError(PENDING)
+        elif pin != (current.get(), spec.key, sid) or not await owns(self.cli, sid):
             raise RouteError(UNAVAILABLE)
         return sid, spec, False
 
@@ -813,20 +917,47 @@ class BotMenu:
             self.store.forget_send(turn)
         return True
 
-    async def ready_to_leave(self, peer, catalog):
+    def pending_hint(self, peer, sid):
+        state = self.store.peer(peer)
+        keys = [key for key, value in state["sessions"].items() if value == sid]
+        lookup = model_map(self.store.settings(peer))[1]
+        # Never suggest a bare /new for a different model. Numeric preset
+        # names could be interpreted as a menu position; prefer a safe alias.
+        for key in keys:
+            spec = resolve(key, lookup) or self.pending_custom(peer, key)
+            if spec and spec.key == key:
+                for token in (key, *spec.aliases):
+                    if not token.isdecimal():
+                        return f"模型 {key} 的上一轮尚未确认结束。请稍后重试，或发 /new {token} 另开会话后再切换。"
+            if key == self.store.get_active_spec(peer).key:
+                return PENDING
+        return "旧模型的上一轮尚未确认结束。请先在 Orca 核实原会话已结束并恢复相应模型预设，再重试切换。"
+
+    async def leave_refusal(self, peer, catalog):
         # A send receipt may mean "queued". Merely switching Bots is never
         # permission to withdraw a message or cancel work on another pane.
         app = self.bridge
+        if peer not in self.store.data["peers"]:
+            return ""
+        state = self.store.peer(peer)
+        active = self.store.active(peer, catalog)
         for key, turn in list(app._pending_orca.items()):
-            if key[0] != peer or turn.store_sid not in self.store.peer(peer)["sessions"].values():
+            if key[0] != peer or turn.store_sid not in state["sessions"].values():
                 continue
+            if turn.bot and active != turn.bot:
+                return RESTORE
             if turn.cancel_params or not turn.dispatch or not turn.dispatch.done():
-                return False
+                return self.pending_hint(peer, turn.store_sid)
             with use(turn.bot):
                 if not await self.settled(turn):
-                    return False
+                    return self.pending_hint(peer, turn.store_sid)
             app._clear_pending_turn(key, turn)
-        return await self.recovered(peer, self.store.active(peer, catalog))
+        for sid, row in list(state.get("pending_operations", {}).items()):
+            if not active or row["bot_id"] != active.id or row["worktree"] != active.worktree:
+                return RESTORE
+            if not await self.recovered(peer, active, sid):
+                return self.pending_hint(peer, sid)
+        return ""
 
     async def handle(self, event, send):
         peer = event.chat_id
@@ -900,11 +1031,11 @@ class BotMenu:
                     await send(peer, str(error))
                     return
                 try:
-                    ready = await self.ready_to_leave(peer, catalog)
+                    refusal = await self.leave_refusal(peer, catalog)
                 except (OSError, RuntimeError, ValueError, KeyError, TypeError, AttributeError):
-                    ready = False
-                if not ready:
-                    await send(peer, PENDING)
+                    refusal = RESTORE
+                if refusal:
+                    await send(peer, refusal)
                     return
                 changed = target != self.store.active(peer, catalog)
                 try:
@@ -934,8 +1065,7 @@ class BotMenu:
                     await send(peer, "无法切换 Bot，已保留原选择，首句未发送。请发 /bot 重试。")
                     return
                 if changed:
-                    self.menus.pop(peer, None)
-                    self.needs_model_menu.add(peer)
+                    self.invalidate_models(peer)
                     app._reset_bot_cache(peer)
                 verb = "已切换到" if changed else "当前已是"
                 await send(peer, f"{verb} {display_name(target.name)} · {spec.label}（{spec.agent}）")

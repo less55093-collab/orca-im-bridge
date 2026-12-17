@@ -473,7 +473,7 @@ class OrcaQQBridge:
         if created:
             spec = self.store.launch_spec(spec)
             sid = await self._create_session(spec)
-            self.store.record_default(peer_id, spec)
+            self.bots.record_default(peer_id, spec)
         if created:
             previous_for_model = peer["sessions"].get(spec.key)
             if previous_for_model:
@@ -573,8 +573,7 @@ class OrcaQQBridge:
             return True
 
         if cmd in {"/model", "/models", "/m"} and len(parts) == 1:
-            await self.bots.models(peer_id).show(peer_id, self._send_notice)
-            self.bots.needs_model_menu.discard(peer_id)
+            await self.bots.show_models(peer_id, self._send_notice)
             return True
 
         if cmd == "/status":
@@ -590,29 +589,27 @@ class OrcaQQBridge:
         if cmd in {"/model", "/models", "/m", "/new", "/reset"}:
             force_new = cmd in {"/new", "/reset"}
             if len(parts) > 1:
-                if peer_id in self.bots.needs_model_menu and parts[1].isdecimal():
-                    await self._send_notice(peer_id, "已切换 Bot，请先发 /model 刷新模型序号。")
-                    return True
-                spec = await self.bots.models(peer_id).select(
-                    peer_id, parts[1], self._send_notice, force_new=force_new
+                spec, choice = await self.bots.select_model(
+                    event, parts[1], self._send_notice, force_new=force_new
                 )
                 if spec is None:
                     return True
             else:
-                spec = self.store.get_active_spec(peer_id)
+                spec, choice = self.store.get_active_spec(peer_id), None
             if (
                 not force_new
                 and spec.key == self.store.get_active_spec(peer_id).key
                 and self._peer_lock(peer_id).locked()
             ):
                 if len(parts) >= 3 and parts[2].strip():
-                    await self._enqueue_turn(dataclasses.replace(event, text=parts[2].strip()))
+                    sid = self.store.peer(peer_id)["sessions"].get(spec.key)
+                    await self._enqueue_turn(self.bots.model_prompt(event, parts, spec, sid, choice))
                 else:
                     await self.qq.send_text(peer_id, f"{bots.name(BOT_NAME)} 已在使用 {plain_text(spec.label)} ({spec.key})")
                 return True
             sid, spec, created = await self._switch_model(peer_id, spec, force_new=force_new)
             if len(parts) >= 3 and parts[2].strip():
-                await self._enqueue_turn(dataclasses.replace(event, text=parts[2].strip()), interrupt=False)
+                await self._enqueue_turn(self.bots.model_prompt(event, parts, spec, sid, choice), interrupt=False)
             verb = f"{bots.name(BOT_NAME)} 新建会话" if force_new else "已切换模型"
             await self.qq.send_text(
                 peer_id,
@@ -1112,6 +1109,7 @@ class OrcaQQBridge:
             turn.peer_id = peer_id
             turn.store_sid = session_id
             turn.native_sid = await self._resolve_native_session(session_id)
+            await self.bots.verify_numbered(peer_id, batch, session_id, turn.native_sid)
             key = bots.lane(peer_id, turn.native_sid, turn.bot)
             await self._settle_previous_turn(key)
 

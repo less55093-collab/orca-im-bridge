@@ -63,9 +63,29 @@ def _title(spec, row):
 
 
 @dataclass(frozen=True)
+class Choice:
+    """The advertised model can be more specific than its saved chat alias."""
+
+    spec: ModelSpec
+    resolved_model: str
+    reported_sid: str
+
+    def matches(self, sid, model, effort):
+        if not self.spec.model:
+            return True
+        if not model:
+            # Some providers expose no live options. A previously reported
+            # model disappearing from the very same session is not a match.
+            return sid != self.reported_sid
+        return model in (self.spec.model, self.resolved_model) and (
+            not self.spec.effort or not effort or effort == self.spec.effort
+        )
+
+
+@dataclass(frozen=True)
 class Menu:
     text: str
-    choices: tuple[ModelSpec, ...]
+    choices: tuple[Choice, ...]
     # The current chat may be keyed by an alias or unnamed agent default.
     current: ModelSpec
     sid: str
@@ -81,7 +101,7 @@ async def _current(bridge, cli, native, active, sid):
                 native_id = bridge._native_session_id(sid, target)
                 options = await native("agentSession.options", {"sessionId": native_id}, timeout=5)
                 current = options["current"]
-                model = _id(current.get("model"))
+                model = _id(current.get("model")) if options.get("ok") is not False else ""
                 if model:
                     place = (target.get("places") or [{}])[0]
                     agent = _id(place.get("agent")) or active.agent
@@ -237,9 +257,13 @@ def render(active, sid, current, catalog, truncated, presets):
         truncated |= len(entries) > limit
         lines.extend(("", f"【{catalog[agent][0]}】"))
         for offset, (spec, title) in enumerate(entries[:limit]):
-            choices.append(spec)
+            rows = catalog[agent][1] or []
+            resolved = next((_id(r.get("resolvedModel")) for r in rows if r["id"] == spec.model), "")
+            marked = not offset and agent == current.agent
+            reported = sid if marked and current is not active else ""
+            choices.append(Choice(spec, resolved, reported))
             marker = ""
-            if not offset and agent == current.agent:
+            if marked:
                 current_number = len(choices)
                 marker = " ← 当前"
             lines.append(f"{len(choices)}. {title}{marker}")
@@ -258,7 +282,8 @@ def render(active, sid, current, catalog, truncated, presets):
 class ModelMenu:
     """One instance per channel. Only a delivered menu replaces its peer's numbers."""
 
-    def __init__(self, bridge, cli, native, worktree, presets, lookup):
+    def __init__(self, bridge, cli, native, worktree, presets, lookup, *, bot):
+        self.bot = bot
         self.bridge = bridge
         self.cli, self.native = cli, native
         self.worktree = worktree
@@ -287,34 +312,58 @@ class ModelMenu:
             self.shown[peer] = (time.monotonic(), menu)
             self.incomplete.discard(peer)
 
-    async def select(self, peer, token, send, *, force_new=False):
-        if not token.isdecimal() or (peer not in self.shown and token in self.lookup):
+    async def select(self, peer, token, send, *, expected, allow_first, force_new=False):
+        if not token.isdecimal() or (allow_first and expected is None and token in self.lookup):
             spec = resolve(token, self.lookup)
             if not spec:
                 await send(peer, "未识别的模型，请发 /model 查看列表，或用 agent:model[:effort]。")
-            return spec
+            return spec, None
         async with self.locks.setdefault(peer, asyncio.Lock()):
-            if peer in self.incomplete:
-                await send(peer, "模型列表未完整送达，请重新发 /model 后再选。")
-                return None
-            if peer in self.shown:
-                when, menu = self.shown[peer]
+            if (
+                peer in self.incomplete
+                or expected is not self.shown.get(peer)
+                or (expected is None and not allow_first)
+            ):
+                await send(peer, "模型列表已变化或未完整送达，请重新发 /model 刷新序号。")
+                return None, None
+            if expected is not None:
+                when, menu = expected
                 if time.monotonic() - when >= MENU_TTL:
                     await send(peer, "序号已过期，请重新发 /model 查看。")
-                    return None
+                    return None, None
             else:
                 menu = await self._read(peer)
             number = int(token) if len(token) <= 3 else 0
             if not 1 <= number <= len(menu.choices):
                 await send(peer, "序号超出范围，请发 /model 查看可用序号。")
-                return None
-            spec = menu.choices[number - 1]
+                return None, None
+            choice = menu.choices[number - 1]
+            spec = choice.spec
             if (
                 not force_new
                 and number == menu.current_number
                 and menu.sid
                 and spec.agent == menu.current.agent
+                and self.bridge.store.launch_spec(menu.current) == menu.current
                 and self.bridge.store.peer(peer)["sessions"].get(menu.current.key) == menu.sid
             ):
-                return menu.current
-            return spec
+                # Reusing an alias is safe only while it still points at the
+                # live option shown to the phone, including commands without text.
+                confirmed = await self.bridge._session_is_alive(menu.sid)
+                if confirmed and choice.reported_sid and spec.model:
+                    live = await _current(self.bridge, self.cli, self.native, menu.current, menu.sid)
+                    confirmed = (
+                        live is not menu.current
+                        and live.agent == spec.agent
+                        and choice.matches(menu.sid, live.model, live.effort)
+                    )
+                if not confirmed:
+                    self.shown.pop(peer, None)
+                    await send(peer, "模型会话已变化，请重新发 /model 刷新序号。")
+                    return None, None
+                return menu.current, choice
+            # Agent-only choices can map to "default". Pin the displayed
+            # agent instead of letting a later launch substitute the Bot default.
+            if self.bridge.store.launch_spec(spec) != spec:
+                spec = _selection(spec.agent, spec.model, spec.effort, ())
+            return spec, choice

@@ -425,7 +425,7 @@ class OrcaWeixinBridge:
             return existing_sid, spec, False
         spec = self.store.launch_spec(spec)
         new_sid = await self._create_session(spec)
-        self.store.record_default(peer_id, spec)
+        self.bots.record_default(peer_id, spec)
         self.store.bind(p, spec.key, new_sid)
         p["last_seen_assistant_hash"][new_sid] = ""
         self.store.save()
@@ -455,8 +455,7 @@ class OrcaWeixinBridge:
             return True
 
         if cmd in {"/model", "/models", "/m"} and len(parts) == 1:
-            await self.bots.models(peer_id).show(peer_id, self.wx.send_text)
-            self.bots.needs_model_menu.discard(peer_id)
+            await self.bots.show_models(peer_id, self.wx.send_text)
             return True
 
         if cmd in {"/status"}:
@@ -476,23 +475,21 @@ class OrcaWeixinBridge:
         if cmd in {"/model", "/models", "/m", "/new", "/reset"}:
             force_new = cmd in {"/new", "/reset"}
             if len(parts) > 1:
-                if peer_id in self.bots.needs_model_menu and parts[1].isdecimal():
-                    await self.wx.send_text(peer_id, "已切换 Bot，请先发 /model 刷新模型序号。")
-                    return True
-                spec = await self.bots.models(peer_id).select(
-                    peer_id, parts[1], self.wx.send_text, force_new=force_new
+                spec, choice = await self.bots.select_model(
+                    event, parts[1], self.wx.send_text, force_new=force_new
                 )
                 if spec is None:
                     return True
             else:
-                spec = self.store.get_active_spec(peer_id)
+                spec, choice = self.store.get_active_spec(peer_id), None
             if (
                 not force_new
                 and spec.key == self.store.get_active_spec(peer_id).key
                 and self._peer_lock(peer_id).locked()
             ):
                 if len(parts) >= 3 and parts[2].strip():
-                    await self._enqueue_turn(dataclasses.replace(event, text=parts[2].strip()))
+                    sid = self.store.peer(peer_id)["sessions"].get(spec.key)
+                    await self._enqueue_turn(self.bots.model_prompt(event, parts, spec, sid, choice))
                 else:
                     await self.wx.send_text(peer_id, f"{bots.name(BOT_NAME)} 已在使用 {spec.label} ({spec.key})")
                 return True
@@ -509,7 +506,7 @@ class OrcaWeixinBridge:
                 )
             await self.wx.send_text(peer_id, notice)
             if len(parts) >= 3 and parts[2].strip():
-                await self._enqueue_turn(dataclasses.replace(event, text=parts[2].strip()), interrupt=False)
+                await self._enqueue_turn(self.bots.model_prompt(event, parts, spec, sid, choice), interrupt=False)
             return True
 
         return False
@@ -771,7 +768,7 @@ class OrcaWeixinBridge:
             if created:
                 spec = self.store.launch_spec(spec)
                 sid = await self._create_session(spec)
-                self.store.record_default(peer_id, spec)
+                self.bots.record_default(peer_id, spec)
                 self.store.bind(peer, spec.key, sid)
                 peer["last_seen_assistant_hash"][sid] = ""
             if force_new:
@@ -1003,6 +1000,7 @@ class OrcaWeixinBridge:
             self._active_turns[session_id] += 1
             turn.store_sid = session_id
             turn.native_sid = await self._resolve_native_session(session_id)
+            await self.bots.verify_numbered(peer_id, batch, session_id, turn.native_sid)
             key = bots.lane(peer_id, turn.native_sid, turn.bot)
             await self._settle_previous_turn(key)
 
