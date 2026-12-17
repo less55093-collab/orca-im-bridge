@@ -450,44 +450,14 @@ class OrcaQQBridge:
         logger.info("Created new Orca Bot session %s (%s)", sid, chat_title)
         return sid
 
-    async def ensure_peer_session(self, peer_id: str) -> Tuple[str, ModelSpec, bool]:
-        peer = self.store.peer(peer_id)
-        spec = self.store.get_active_spec(peer_id)
-        sid = peer["sessions"].get(spec.key, "")
-        if sid and await self._session_is_alive(sid):
-            return sid, spec, False
-        return await self._select_session(peer_id, spec, force_new=True, handoff=False)
-
-    async def _select_session(
-        self,
-        peer_id: str,
-        spec: ModelSpec,
-        *,
-        force_new: bool,
-        handoff: bool,
+    async def ensure_peer_session(
+        self, peer_id: str, *, force_new: bool = False
     ) -> Tuple[str, ModelSpec, bool]:
-        peer = self.store.peer(peer_id)
-        previous = peer["sessions"].get(self.store.get_active_spec(peer_id).key)
-        sid = peer["sessions"].get(spec.key, "")
-        created = force_new or not sid or not await self._session_is_alive(sid)
-        if created:
-            spec = self.store.launch_spec(spec)
-            sid = await self._create_session(spec)
-            self.bots.record_default(peer_id, spec)
-        if created:
-            previous_for_model = peer["sessions"].get(spec.key)
-            if previous_for_model:
-                peer["watcher_seen"].pop(previous_for_model, None)
-                peer["delivered_assistant_item_ids"].pop(previous_for_model, None)
-                peer["assistant_delivery_initialized"].pop(previous_for_model, None)
-                peer["abandoned_assistant_item_ids"].pop(previous_for_model, None)
-        self.store.bind(peer, spec.key, sid)
-        if force_new:
-            peer["pending_handoff_from"] = None
-        elif handoff and previous and previous != sid:
-            peer["pending_handoff_from"] = previous
-        self.store.set_active_spec(peer_id, spec)
-        return sid, spec, created
+        spec = self.store.get_active_spec(peer_id)
+        sid = self.store.peer(peer_id)["sessions"].get(spec.key)
+        if not force_new and sid and await self._session_is_alive(sid):
+            return sid, spec, False
+        return await self.bots.activate(peer_id, spec, force_new=True)
 
     def _supersede_foreground(self, peer_id: str) -> None:
         foreground = self._foreground.get(peer_id)
@@ -507,20 +477,21 @@ class OrcaQQBridge:
         if not turn.delivering:
             task.cancel()
 
-    async def _switch_model(self, peer_id: str, spec: ModelSpec, *, force_new=False):
+    async def _switch_model(self, peer_id: str, spec: ModelSpec, *, force_new=False, choice=None):
         self.bots.guard_model_change(peer_id)
         if (
             not force_new
             and spec.key == self.store.get_active_spec(peer_id).key
             and self._peer_lock(peer_id).locked()
         ):
-            return self.store.peer(peer_id)["sessions"].get(spec.key, ""), spec, False
+            sid = await self.bots.busy_session(peer_id, spec, choice)
+            return sid, spec, False
         self._switching[peer_id] += 1
         try:
             if force_new or spec.key != self.store.get_active_spec(peer_id).key:
                 self._supersede_foreground(peer_id)
             async with self._peer_lock(peer_id):
-                return await self._select_session(peer_id, spec, force_new=force_new, handoff=True)
+                return await self.bots.activate(peer_id, spec, force_new=force_new, choice=choice)
         finally:
             self._switching[peer_id] -= 1
             if not self._switching[peer_id]:
@@ -601,13 +572,15 @@ class OrcaQQBridge:
                 and spec.key == self.store.get_active_spec(peer_id).key
                 and self._peer_lock(peer_id).locked()
             ):
+                sid = await self.bots.busy_session(peer_id, spec, choice)
                 if len(parts) >= 3 and parts[2].strip():
-                    sid = self.store.peer(peer_id)["sessions"].get(spec.key)
                     await self._enqueue_turn(self.bots.model_prompt(event, parts, spec, sid, choice))
                 else:
                     await self.qq.send_text(peer_id, f"{bots.name(BOT_NAME)} 已在使用 {plain_text(spec.label)} ({spec.key})")
                 return True
-            sid, spec, created = await self._switch_model(peer_id, spec, force_new=force_new)
+            sid, spec, created = await self._switch_model(
+                peer_id, spec, force_new=force_new, choice=choice
+            )
             if len(parts) >= 3 and parts[2].strip():
                 await self._enqueue_turn(self.bots.model_prompt(event, parts, spec, sid, choice), interrupt=False)
             verb = f"{bots.name(BOT_NAME)} 新建会话" if force_new else "已切换模型"
@@ -1104,12 +1077,11 @@ class OrcaQQBridge:
         session_id = ""
         self._busy_peers.add(peer_id)
         try:
-            session_id, spec, _ = await self.bots.session_for(peer_id, batch)
+            session_id, spec, native = await self.bots.session_for(peer_id, batch)
             self._active_turns[session_id] += 1
             turn.peer_id = peer_id
             turn.store_sid = session_id
-            turn.native_sid = await self._resolve_native_session(session_id)
-            await self.bots.verify_numbered(peer_id, batch, session_id, turn.native_sid)
+            turn.native_sid = native
             key = bots.lane(peer_id, turn.native_sid, turn.bot)
             await self._settle_previous_turn(key)
 
@@ -1127,7 +1099,11 @@ class OrcaQQBridge:
                     self.store.save()
             prev_sid = str(peer.get("pending_handoff_from") or "").strip()
             handoff_context = ""
-            if prev_sid and prev_sid != session_id and prev_sid in peer["sessions"].values():
+            if (
+                prev_sid and prev_sid != session_id and prev_sid in peer["sessions"].values()
+                and await self.bots.verified_source(peer_id, prev_sid)
+            ):
+                await self.bots.check_active(peer_id, spec, session_id, pane=native)
                 handoff_context = await self._build_recent_context_snippet(prev_sid)
 
             text = self._compose_orca_envelope(
@@ -1137,6 +1113,7 @@ class OrcaQQBridge:
                 handoff_context=handoff_context,
             )
             page = await self._context_journal_page(turn.native_sid, limit=1)
+            await self.bots.check_active(peer_id, spec, session_id, pane=native)
             if turn.superseded or self._stopping:
                 return
             params = _native_mutation(

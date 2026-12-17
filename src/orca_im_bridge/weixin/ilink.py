@@ -606,6 +606,10 @@ def _inbound_text_record(message, items) -> Tuple[Tuple[str, ...], str]:
     return record
 
 
+# A switch command may be rejected long after gateway admission. Neither
+# inline references nor the ID cache should replay its arguments as context.
+_SWITCH = re.compile(r"^\s*/(?:m|models?|new|reset|b|bot)(?:\s|$)", re.I)
+
 _QuoteScope = Tuple[str, str]  # account, chat
 _QuoteKey = Tuple[bool, Tuple[str, ...]]  # outbound, ordered server IDs
 
@@ -698,6 +702,9 @@ def _quote_lines(
                 item = {}
             payload = item.get("text_item")
             original = payload.get("text") if isinstance(payload, dict) else None
+            if _SWITCH.match(title) or (isinstance(original, str) and _SWITCH.match(original)):
+                quotes.append((depth, "引用原文不可用", ""))
+                break
             if item.get("type") in MEDIA_ITEM_TYPES:
                 quotes.append((depth, "媒体", title))
                 covered_titles.add(title)
@@ -1097,7 +1104,10 @@ class WeixinILinkClient:
                 if self._fallback.is_duplicate(f"content:{sender_id}:{hashlib.md5(text.encode()).hexdigest()}"):
                     return
             # Resolve first, then retain only the new text, before any batching.
-            self._quotes.put(scope, ids, raw)
+            if self.inbound_gate and _SWITCH.match(raw):
+                self._quotes.block(scope, ids)
+            else:
+                self._quotes.put(scope, ids, raw)
 
             if self._poll_session and not self.typing_cache.get(sender_id):
                 asyncio.create_task(

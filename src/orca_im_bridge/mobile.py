@@ -82,6 +82,69 @@ class Choice:
         )
 
 
+async def _resolved_alias(cli, worktree, spec, live):
+    """Only an unambiguous, local provider mapping can prove a typed alias."""
+    response = await cli(
+        "agent", "models", "--agent", spec.agent, "--worktree", worktree,
+        timeout=CATALOG_TIMEOUT, allow_error_json=True,
+    )
+    result = response.get("result") or {}
+    if response.get("ok") is not True or result.get("agent", spec.agent) != spec.agent:
+        return False
+    rows = [row for row in result["models"] if row.get("id") == spec.model]
+    return (
+        len(rows) == 1
+        and rows[0].get("available") is not False
+        and rows[0].get("enabled") is not False
+        and _id(rows[0].get("resolvedModel")) == live
+    )
+
+
+async def verify_model(cli, native, worktree, sid, pane, spec, saved, choice=None):
+    """Check both the saved request and the option shown to the phone.
+
+    Persist only identities. Never authorize a different live model because
+    the same logical chat, native pane or agent happened to survive.
+    """
+    request = [spec.agent, spec.model, spec.effort]
+    if saved and saved["request"] != request:
+        raise ValueError("Model preset changed")
+    options = await native("agentSession.options", {"sessionId": pane}, timeout=5)
+    if (
+        options.get("ok") is False
+        or options.get("sessionId", pane) != pane
+        or options.get("agent", spec.agent) != spec.agent
+    ):
+        raise ValueError("Unconfirmed options")
+    live = options.get("current")
+    if live is None and "current" not in options and isinstance(options.get("conversationCommands"), list):
+        # Older adapters expose conversation commands but no live options.
+        live = {}
+    if not isinstance(live, dict):
+        raise ValueError("Missing live options")
+    model, effort = live.get("model"), live.get("effort")
+    if model == "" and not spec.model:
+        model = None
+    if live.get("agent", spec.agent) != spec.agent or (model is not None and not _id(model)):
+        raise ValueError("Unconfirmed agent or model")
+    if saved and saved["model"] and model != saved["model"]:
+        raise ValueError("Live model changed")
+    if choice and (choice.spec.agent != spec.agent or not choice.matches(sid, model, effort)):
+        raise ValueError("Menu choice changed")
+    if spec.effort and effort and spec.effort != effort:
+        raise ValueError("Effort changed")
+    if spec.model and not model and "current" in options:
+        raise ValueError("Incomplete live options")
+    if spec.model and model and model != spec.model and not (saved and saved["model"] == model):
+        # A numbered selection is bound to the receipt, never a later catalog.
+        if choice and choice.spec.model == spec.model:
+            if choice.resolved_model != model:
+                raise ValueError("Menu alias changed")
+        elif not await _resolved_alias(cli, worktree, spec, model):
+            raise ValueError("Unconfirmed model alias")
+    return {"sid": sid, "request": request, "model": model}
+
+
 @dataclass(frozen=True)
 class Menu:
     text: str
@@ -294,14 +357,18 @@ class ModelMenu:
 
     async def _read(self, peer):
         active = self.bridge.store.get_active_spec(peer)
-        sid = self.bridge.store.peer(peer)["sessions"].get(active.key, "")
+        state = self.bridge.store.peer(peer)
+        sid = state["sessions"].get(active.key, "")
         if sid and not await self.bridge._session_is_alive(sid):
             sid = ""
         current, (catalog, truncated) = await asyncio.gather(
             _current(self.bridge, self.cli, self.native, active, sid),
             _catalog(self.cli, self.worktree, active),
         )
-        return render(active, sid, current, catalog, truncated, self.presets)
+        menu = render(active, sid, current, catalog, truncated, self.presets)
+        if state.get("model_paused"):
+            menu = replace(menu, text="转发已暂停。请核对后选模型，或发 /new 序号 新建。\n" + menu.text)
+        return menu
 
     async def show(self, peer, send):
         async with self.locks.setdefault(peer, asyncio.Lock()):
@@ -347,20 +414,8 @@ class ModelMenu:
                 and self.bridge.store.launch_spec(menu.current) == menu.current
                 and self.bridge.store.peer(peer)["sessions"].get(menu.current.key) == menu.sid
             ):
-                # Reusing an alias is safe only while it still points at the
-                # live option shown to the phone, including commands without text.
-                confirmed = await self.bridge._session_is_alive(menu.sid)
-                if confirmed and choice.reported_sid and spec.model:
-                    live = await _current(self.bridge, self.cli, self.native, menu.current, menu.sid)
-                    confirmed = (
-                        live is not menu.current
-                        and live.agent == spec.agent
-                        and choice.matches(menu.sid, live.model, live.effort)
-                    )
-                if not confirmed:
-                    self.shown.pop(peer, None)
-                    await send(peer, "模型会话已变化，请重新发 /model 刷新序号。")
-                    return None, None
+                # Verification happens under the same lock as all other
+                # selections, even for named choices and desktop commands.
                 return menu.current, choice
             # Agent-only choices can map to "default". Pin the displayed
             # agent instead of letting a later launch substitute the Bot default.

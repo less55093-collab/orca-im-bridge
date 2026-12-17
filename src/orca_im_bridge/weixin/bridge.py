@@ -417,19 +417,11 @@ class OrcaWeixinBridge:
     async def ensure_peer_session(
         self, peer_id: str, *, force_new: bool = False
     ) -> Tuple[str, ModelSpec, bool]:
-        """Returns (session_id, active_spec, created_new)."""
-        p = self.store.peer(peer_id)
         spec = self.store.get_active_spec(peer_id)
-        existing_sid = str((p.get("sessions") or {}).get(spec.key) or "").strip()
-        if not force_new and existing_sid and await self._session_is_alive(existing_sid):
-            return existing_sid, spec, False
-        spec = self.store.launch_spec(spec)
-        new_sid = await self._create_session(spec)
-        self.bots.record_default(peer_id, spec)
-        self.store.bind(p, spec.key, new_sid)
-        p["last_seen_assistant_hash"][new_sid] = ""
-        self.store.save()
-        return new_sid, spec, True
+        sid = self.store.peer(peer_id)["sessions"].get(spec.key)
+        if not force_new and sid and await self._session_is_alive(sid):
+            return sid, spec, False
+        return await self.bots.activate(peer_id, spec, force_new=True)
 
     # --- Slash Commands on WeChat ---
 
@@ -487,13 +479,15 @@ class OrcaWeixinBridge:
                 and spec.key == self.store.get_active_spec(peer_id).key
                 and self._peer_lock(peer_id).locked()
             ):
+                sid = await self.bots.busy_session(peer_id, spec, choice)
                 if len(parts) >= 3 and parts[2].strip():
-                    sid = self.store.peer(peer_id)["sessions"].get(spec.key)
                     await self._enqueue_turn(self.bots.model_prompt(event, parts, spec, sid, choice))
                 else:
                     await self.wx.send_text(peer_id, f"{bots.name(BOT_NAME)} 已在使用 {spec.label} ({spec.key})")
                 return True
-            sid, spec, created = await self._switch_model(peer_id, spec, force_new=force_new)
+            sid, spec, created = await self._switch_model(
+                peer_id, spec, force_new=force_new, choice=choice
+            )
             if force_new:
                 notice = (
                     f"🆕 已开启全新 **{bots.name(BOT_NAME)}** 微信会话\n"
@@ -754,29 +748,18 @@ class OrcaWeixinBridge:
         if not turn.stopping:
             task.cancel()
 
-    async def _switch_model(self, peer_id, spec, *, force_new=False):
+    async def _switch_model(self, peer_id, spec, *, force_new=False, choice=None):
         self.bots.guard_model_change(peer_id)
-        previous = self.store.get_active_spec(peer_id)
-        peer = self.store.peer(peer_id)
-        if not force_new and previous.key == spec.key and self._peer_lock(peer_id).locked():
-            return peer["sessions"].get(spec.key, ""), spec, False
+        if (
+            not force_new
+            and self.store.get_active_spec(peer_id).key == spec.key
+            and self._peer_lock(peer_id).locked()
+        ):
+            sid = await self.bots.busy_session(peer_id, spec, choice)
+            return sid, spec, False
         self._supersede_foreground(peer_id)
         async with self._peer_lock(peer_id):
-            old = peer["sessions"].get(self.store.get_active_spec(peer_id).key)
-            sid = peer["sessions"].get(spec.key)
-            created = force_new or not sid or not await self._session_is_alive(sid)
-            if created:
-                spec = self.store.launch_spec(spec)
-                sid = await self._create_session(spec)
-                self.bots.record_default(peer_id, spec)
-                self.store.bind(peer, spec.key, sid)
-                peer["last_seen_assistant_hash"][sid] = ""
-            if force_new:
-                peer["pending_handoff_from"] = None
-            elif old and old != sid:
-                peer["pending_handoff_from"] = old
-            self.store.set_active_spec(peer_id, spec)
-            return sid, spec, created
+            return await self.bots.activate(peer_id, spec, force_new=force_new, choice=choice)
 
     async def _enqueue_turn(self, event: InboundWeixinMessage, *, interrupt: bool = True) -> None:
         if self._stopping:
@@ -996,11 +979,10 @@ class OrcaWeixinBridge:
         session_id = ""
         self._busy_peers.add(peer_id)
         try:
-            session_id, spec, _ = await self.bots.session_for(peer_id, batch)
+            session_id, spec, native = await self.bots.session_for(peer_id, batch)
             self._active_turns[session_id] += 1
             turn.store_sid = session_id
-            turn.native_sid = await self._resolve_native_session(session_id)
-            await self.bots.verify_numbered(peer_id, batch, session_id, turn.native_sid)
+            turn.native_sid = native
             key = bots.lane(peer_id, turn.native_sid, turn.bot)
             await self._settle_previous_turn(key)
 
@@ -1010,7 +992,11 @@ class OrcaWeixinBridge:
                 self.store.save()
             prev_sid = str(peer.get("pending_handoff_from") or "").strip()
             handoff_context = ""
-            if prev_sid and prev_sid != session_id and prev_sid in peer["sessions"].values():
+            if (
+                prev_sid and prev_sid != session_id and prev_sid in peer["sessions"].values()
+                and await self.bots.verified_source(peer_id, prev_sid)
+            ):
+                await self.bots.check_active(peer_id, spec, session_id, pane=native)
                 handoff_context = await self._build_recent_context_snippet(prev_sid)
 
             text = self._compose_orca_envelope(
@@ -1021,6 +1007,7 @@ class OrcaWeixinBridge:
                 handoff_context=handoff_context,
             )
             page = await self._context_journal_page(turn.native_sid, limit=1)
+            await self.bots.check_active(peer_id, spec, session_id, pane=native)
             if turn.superseded:
                 return
             params = _native_mutation(
