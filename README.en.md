@@ -118,7 +118,7 @@ Alternatively use `--app-secret-env VARIABLE_NAME` or `--app-secret-file /secure
 | `/model` or `/m` | Refresh the numbered shortlist by installed agent and see the current model |
 | `/model 2 [prompt]` or `/m 2` | Select the second entry. Numbers follow the last menu in this DM for 10 minutes |
 | `/model codex [prompt]` | Switch by preset or alias, reusing a chat with recent context |
-| `/model agent:model[:effort]` | Select any supported model, including those outside the shortlist |
+| `/model agent:model[:effort]` | Select an agent, model and optional effort. For a model ID containing a colon, use the menu number or a preset name |
 | `/new [number or name] [prompt]` | Start a fresh conversation |
 | `/compact [focus]` | Request compaction where supported |
 | `/clear` | Clear context while keeping logical ID and model. Disk history remains |

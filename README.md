@@ -118,7 +118,7 @@ orca-im setup qq --app-id 'APP_ID' --prompt-secret --openid 'OWNER_OPENID' --ins
 | `/model` 或 `/m` | 查看当前模型，按已安装的智能体刷新精选列表 |
 | `/model 2 [问题]` 或 `/m 2` | 切到第 2 项。按这条私聊里上次看到的序号选择，10 分钟内有效 |
 | `/model codex [问题]` | 用预设或别名切换，复用已有会话并带上近期上下文 |
-| `/model agent:model[:effort]` | 用完整标识直切，包括精选列表外的受支持模型 |
+| `/model agent:model[:effort]` | 按智能体、模型和可选等级直切。模型 ID 本身含冒号时，请使用列表序号或预设名 |
 | `/new [序号或名称] [首句]` | 新建空白会话 |
 | `/compact [重点]` | 请求压缩，支持程度取决于 Agent |
 | `/clear` | 清上下文，保留逻辑会话 ID 和模型，不删除磁盘历史 |

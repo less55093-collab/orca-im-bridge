@@ -5,9 +5,10 @@ from __future__ import annotations
 import asyncio
 import re
 import time
+from collections import Counter
 from dataclasses import dataclass, replace
 
-from .config import ModelSpec, deadline, resolve
+from .config import ModelSpec, deadline, id_token, model_id, resolve
 from .delivery import deliver_menu
 from .orca import ORCA_MISSING_AGENT_CODES, _orca_error_code
 
@@ -26,7 +27,8 @@ HELP = """可以直接发消息、图片或文件。
 /model 或 /m 按智能体查看模型
 /model 序号 或 /model 名称 切换，后面可接问题
 例如 /m 2 帮我总结一下
-/model agent:model[:effort] 按完整标识切换
+/model agent:model[:effort] 按智能体、模型和可选等级切换
+模型 ID 自带冒号时，请用序号或预设名
 /new [序号或名称] [首句] 开新对话
 /compact [说明] 压缩上下文，部分智能体支持附加说明
 /clear 清空上下文，保留模型和会话 ID
@@ -38,11 +40,6 @@ PER_AGENT = 4
 MAX_CHOICES = 12
 MAX_PROBES = 4
 CATALOG_TIMEOUT = 8
-
-
-def _id(value):
-    # A menu entry must round-trip through the same grammar as a typed model.
-    return value if isinstance(value, str) and re.fullmatch(r"[\w][\w./+-]{0,199}", value) else ""
 
 
 def _label(value, fallback):
@@ -96,7 +93,7 @@ async def _resolved_alias(cli, worktree, spec, live):
         len(rows) == 1
         and rows[0].get("available") is not False
         and rows[0].get("enabled") is not False
-        and _id(rows[0].get("resolvedModel")) == live
+        and model_id(rows[0].get("resolvedModel")) == live
     )
 
 
@@ -125,8 +122,10 @@ async def verify_model(cli, native, worktree, sid, pane, spec, saved, choice=Non
     model, effort = live.get("model"), live.get("effort")
     if model == "" and not spec.model:
         model = None
-    if live.get("agent", spec.agent) != spec.agent or (model is not None and not _id(model)):
+    if live.get("agent", spec.agent) != spec.agent or (model is not None and not model_id(model)):
         raise ValueError("Unconfirmed agent or model")
+    if effort not in (None, "") and not id_token(effort):
+        raise ValueError("Invalid live effort")
     if saved and saved["model"] and model != saved["model"]:
         raise ValueError("Live model changed")
     if choice and (choice.spec.agent != spec.agent or not choice.matches(sid, model, effort)):
@@ -142,7 +141,18 @@ async def verify_model(cli, native, worktree, sid, pane, spec, saved, choice=Non
                 raise ValueError("Menu alias changed")
         elif not await _resolved_alias(cli, worktree, spec, model):
             raise ValueError("Unconfirmed model alias")
-    return {"sid": sid, "request": request, "model": model}
+    binding = {"sid": sid, "request": request, "model": model}
+    # Orca may expose an Antigravity family and level as separate fields.
+    # Pin a reported level even for a Bot default. Never derive it from the ID.
+    if spec.agent == "antigravity":
+        expected = spec.effort or (choice and choice.spec.effort)
+        if model and expected and expected != effort:
+            raise ValueError("Unconfirmed effort")
+        if saved and saved.get("effort") and saved["effort"] != effort:
+            raise ValueError("Live effort changed")
+        if effort:
+            binding["effort"] = effort
+    return binding
 
 
 @dataclass(frozen=True)
@@ -164,11 +174,13 @@ async def _current(bridge, cli, native, active, sid):
                 native_id = bridge._native_session_id(sid, target)
                 options = await native("agentSession.options", {"sessionId": native_id}, timeout=5)
                 current = options["current"]
-                model = _id(current.get("model")) if options.get("ok") is not False else ""
+                model = model_id(current.get("model")) if options.get("ok") is not False else ""
                 if model:
                     place = (target.get("places") or [{}])[0]
-                    agent = _id(place.get("agent")) or active.agent
-                    return replace(active, agent=agent, model=model, effort=_id(current.get("effort")) or None)
+                    agent = id_token(place.get("agent")) or active.agent
+                    return replace(
+                        active, agent=agent, model=model, effort=id_token(current.get("effort")) or None
+                    )
         except Exception:
             # Unknown session state must not prevent switching away from it.
             pass
@@ -187,7 +199,7 @@ async def _catalog(cli, worktree, active):
 
     installed = {}
     for row in agents:
-        if not isinstance(row, dict) or not (agent := _id(row.get("id"))):
+        if not isinstance(row, dict) or not (agent := id_token(row.get("id"))):
             continue
         if any(row.get(k) is False for k in ("installed", "enabled", "available")):
             continue
@@ -216,9 +228,13 @@ async def _catalog(cli, worktree, active):
                     and result.get("agent", agent) == agent
                     and isinstance(rows, list)
                 ):
+                    # A launch ID must identify a single row. In particular,
+                    # two mappings to different full IDs cannot share a number.
+                    ids = Counter(model_id(row.get("id")) for row in rows if isinstance(row, dict))
                     valid = [
                         row for row in rows
-                        if isinstance(row, dict) and _id(row.get("id"))
+                        if isinstance(row, dict) and model_id(row.get("id")) and ids[row["id"]] == 1
+                        and (row.get("resolvedModel") is None or model_id(row["resolvedModel"]))
                         and row.get("available") is not False and row.get("enabled") is not False
                     ]
                     return valid, not valid
@@ -249,9 +265,11 @@ def _selection(agent, model, effort, presets):
     for spec in presets:
         if (spec.agent, spec.model, spec.effort) == (agent, model, effort):
             return spec
-    # A trailing colon is reserved for agent-only options without a preset.
-    # SessionStore persists these as custom specs, with no --model argument.
-    key = f"{agent}:{model}" + (f":{effort}" if effort else "")
+    # Internal keys for opaque IDs must never parse as agent:model:effort.
+    # Neither a command token nor a model ID can contain a double colon.
+    # The existing "agent:" key still means launch with no --model.
+    separator = "::" if ":" in model else ":"
+    key = f"{agent}{separator}{model}" + (f"{separator}{effort}" if effort else "")
     return ModelSpec(key, agent, model, effort, model or f"{agent} 默认模型")
 
 
@@ -266,10 +284,10 @@ def _group(agent, rows, current, presets):
     entries = {}
 
     def add(row, model, effort=None):
-        identity = _id(row.get("resolvedModel")) or model
+        identity = model_id(row.get("resolvedModel")) or model
         if identity not in entries:
             # Pin any advertised launch default to the effort in this menu.
-            level = effort or _id(row.get("defaultEffort")) or None
+            level = effort or id_token(row.get("defaultEffort")) or None
             spec = _selection(agent, model, level, presets)
             entries[identity] = (spec, _title(spec, row))
 
@@ -321,7 +339,7 @@ def render(active, sid, current, catalog, truncated, presets):
         lines.extend(("", f"【{catalog[agent][0]}】"))
         for offset, (spec, title) in enumerate(entries[:limit]):
             rows = catalog[agent][1] or []
-            resolved = next((_id(r.get("resolvedModel")) for r in rows if r["id"] == spec.model), "")
+            resolved = next((model_id(r.get("resolvedModel")) for r in rows if r["id"] == spec.model), "")
             marked = not offset and agent == current.agent
             reported = sid if marked and current is not active else ""
             choices.append(Choice(spec, resolved, reported))

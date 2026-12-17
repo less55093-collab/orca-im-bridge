@@ -31,6 +31,18 @@ except ImportError:  # Python 3.10
             raise TimeoutError from exc
 
 
+def id_token(value):
+    """A single command component, agent ID or effort, without separators."""
+    return value if isinstance(value, str) and re.fullmatch(r"[\w][\w./+-]{0,199}", value) else ""
+
+
+def model_id(value):
+    """A complete model ID from Orca or a preset. Preserve every component."""
+    if not isinstance(value, str) or not 1 <= len(value) <= 200:
+        return ""
+    return value if re.fullmatch(r"[\w][\w./+-]*(?::[\w][\w./+-]*)*", value) else ""
+
+
 @dataclass(frozen=True)
 class ModelSpec:
     key: str
@@ -39,6 +51,12 @@ class ModelSpec:
     effort: str | None = None
     label: str = ""
     aliases: tuple[str, ...] = ()
+
+    def __post_init__(self):
+        if self.model != "" and not model_id(self.model):
+            raise ValueError("Invalid model ID")
+        if self.effort not in (None, "") and not id_token(self.effort):
+            raise ValueError("Invalid effort")
 
 
 def runtime(channel):
@@ -59,7 +77,7 @@ def resolve(raw, presets):
     if token.lower() in presets:
         return presets[token.lower()]
     parts = token.split(":")
-    if len(parts) in (2, 3) and all(re.fullmatch(r"[\w][\w./+-]*", p) for p in parts):
+    if len(parts) in (2, 3) and all(id_token(part) for part in parts):
         return ModelSpec(token, parts[0], parts[1], parts[2] if len(parts) == 3 else None, token)
     return None
 
@@ -68,14 +86,15 @@ def model_map(cfg):
     specs = [ModelSpec("default", cfg["default_agent"], label="Bot default")]
     for row in cfg.get("models", [{"key": a, "agent": a} for a in ("claude", "codex", "gemini")]):
         key = row["key"]
-        if row.get("effort") and not row.get("model"):
+        model, effort = row.get("model"), row.get("effort")
+        if effort and not model:
             raise ValueError("effort requires model")
         specs.append(
             ModelSpec(
                 key,
                 row["agent"],
-                row.get("model") or "",
-                row.get("effort"),
+                "" if model is None else model,
+                effort,
                 row.get("label") or key,
                 tuple(row.get("aliases", ())),
             )

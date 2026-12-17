@@ -13,7 +13,7 @@ from copy import deepcopy
 from dataclasses import dataclass, replace
 from pathlib import Path
 
-from .config import ModelSpec, model_map, resolve
+from .config import ModelSpec, model_id, model_map, resolve
 from .delivery import deliver_menu
 from .discovery import local_host
 from .mobile import MENU_TTL, ModelMenu, verify_model
@@ -1084,6 +1084,11 @@ class BotMenu:
                         return f"模型 {key} 的上一轮尚未确认结束。请稍后重试，或发 /new {token} 另开会话后再切换。"
             if key == self.store.get_active_spec(peer).key:
                 return PENDING
+            custom = state["custom_specs"].get(key, {})
+            model = model_id(custom.get("model"))
+            if ":" in model:
+                # The internal key is deliberately not a phone command.
+                return f"模型 {model} 的上一轮尚未确认结束。请稍后重试，或发 /model 核对后用 /new 序号 另开会话。"
         return "旧模型的上一轮尚未确认结束。请先在 Orca 核实原会话已结束并恢复相应模型预设，再重试切换。"
 
     async def leave_refusal(self, peer, catalog):
