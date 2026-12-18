@@ -99,6 +99,60 @@ class SubmissionRecoveryTests(unittest.IsolatedAsyncioTestCase):
     async def test_rejected_in_restored_watcher_after_manual_verification(self):
         await self.rejected(manual=True, restart=True, background=True)
 
+    async def conflicting_draft(self, *, restart=False, background=False, manual=False):
+        for app, module in self.channels():
+            with self.subTest(channel=module.__name__):
+                pane, turn, _ = await self.uncertain(app)
+                original = self.disk(app)["pending_operations"]
+                page = self.runtime.page(pane)
+                op = turn.operation_id
+                rejected = dict(sessionId=pane, clientOperationId=op, clientMessageId=op, dispatchState="rejected")
+                draft = dict(
+                    sessionId=pane, clientOperationId=op, dispatchState="accepted",
+                    queuedMessageId="draft", keptAsQueuedMessageId="draft",
+                )
+                page.update(queuedMessages=[{"messageId": "draft"}], submissions=[rejected, draft])
+                if restart:
+                    app = self.app(module, app.config)
+                if manual:
+                    await self.conflict(app, pane)
+                    self.assertIsNone(await self.watch(app))
+                    self.assertFalse(self.runtime.rpc)
+                    await self.restore(app, pane)
+                    self.assertEqual(self.disk(app)["pending_operations"], original)
+                    self.assertFalse(self.writes())
+                for rows in ([rejected, draft], [draft, rejected]):
+                    page["submissions"] = rows
+                    self.reset_trace()
+                    if background:
+                        self.assertIsNone(await self.watch(app))
+                        self.assertEqual(self.disk(app)["pending_operations"], original)
+                    self.assertIn("未发送", await self.send(app, "blocked", files=("blocked.png",)))
+                    methods = [method for _, method, _ in self.runtime.rpc]
+                    self.assertLess(methods.index("agentSession.options"), methods.index("agentSession.history"))
+                    self.assertEqual(self.disk(app)["pending_operations"], original)
+                    self.assertFalse(self.writes())
+                    self.assertEqual(page["queuedMessages"], [{"messageId": "draft"}])
+
+                # Only the operation number changes. The unrelated draft must survive.
+                draft["clientOperationId"] = "other"
+                if background:
+                    self.assertEqual((await self.watch(app))[-1], pane)
+                    self.assertFalse(self.disk(app)["pending_operations"])
+                    self.assertFalse(self.writes())
+                await self.fresh_once(app, pane)
+                self.assertFalse(self.disk(app)["pending_operations"])
+                self.assertEqual(page["queuedMessages"], [{"messageId": "draft"}])
+
+    async def test_operation_draft_conflicts_in_foreground(self):
+        await self.conflicting_draft()
+
+    async def test_operation_draft_conflicts_in_watcher_after_restart(self):
+        await self.conflicting_draft(restart=True, background=True)
+
+    async def test_operation_draft_conflicts_after_manual_verification(self):
+        await self.conflicting_draft(manual=True, background=True)
+
     async def test_rejection_must_be_unambiguous(self):
         for app, module in self.channels():
             pane, turn, prompt = await self.uncertain(app)
@@ -107,6 +161,7 @@ class SubmissionRecoveryTests(unittest.IsolatedAsyncioTestCase):
             op = turn.operation_id
             rejected = {"clientMessageId": op, "dispatchState": "rejected"}
             accepted = dict(rejected, dispatchState="accepted")
+            operation_only = {"clientOperationId": op, "dispatchState": "rejected"}
             cases = (
                 ("nothing", [], []),
                 ("different", [dict(rejected, clientMessageId=op + "-other")], []),
@@ -114,6 +169,13 @@ class SubmissionRecoveryTests(unittest.IsolatedAsyncioTestCase):
                 ("different session", [dict(rejected, sessionId="other")], []),
                 ("accepted", [accepted], []),
                 ("conflict", [rejected, accepted], []),
+                ("operation only", [operation_only], []),
+                ("operation accepted", [rejected, dict(operation_only, dispatchState="accepted")], []),
+                ("operation pending", [dict(operation_only, dispatchState="pending"), rejected], []),
+                ("operation unknown", [rejected, dict(operation_only, dispatchState="unknown")], []),
+                ("operation session", [dict(operation_only, sessionId="other"), rejected], []),
+                ("operation message", [rejected, dict(operation_only, clientMessageId="other")], []),
+                ("operation draft", [rejected, dict(operation_only, keptAsQueuedMessageId="draft")], []),
                 ("incomplete", [rejected, {"queuedMessageId": op}], []),
                 ("draft", [dict(rejected, keptAsQueuedMessageId="draft")], []),
                 ("other draft", [rejected, {"keptAsQueuedMessageId": op}], []),
@@ -138,6 +200,12 @@ class SubmissionRecoveryTests(unittest.IsolatedAsyncioTestCase):
                     self.assertIn("未发送", await self.send(app, "blocked"))
                     self.assertEqual(self.disk(app)["pending_operations"], original)
                     self.assertFalse(self.writes())
+            # Even with a matching terminal turn, the operation still has
+            # contradictory submission states until the pending row goes.
+            page["submissions"] = [accepted, dict(operation_only, dispatchState="pending")]
+            self.assertIsNone(await self.watch(app))
+            self.assertEqual(self.disk(app)["pending_operations"], original)
+            self.assertFalse(self.writes())
             page["submissions"] = [accepted]
             await self.fresh_once(app, pane)
             self.assertFalse(self.disk(app)["pending_operations"])

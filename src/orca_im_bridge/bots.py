@@ -619,11 +619,16 @@ def _submission_settled(turn, page, record):
     if not operation_id or not isinstance(submissions, list):
         return False
     matching = []
+    message_matched = False
     for row in submissions:
         if not isinstance(row, dict) or row.get("keptAsQueuedMessageId") == operation_id:
             return False
         ids = (row.get("clientMessageId"), row.get("queuedMessageId"))
-        if operation_id not in ids:
+        # An echoed operation ID can reveal a conflicting row, but only
+        # an exact message or queue ID can establish a rejection.
+        if operation_id in ids:
+            message_matched = True
+        elif row.get("clientOperationId") != operation_id:
             continue
         if (
             any(value not in (None, "", operation_id) for value in ids)
@@ -634,13 +639,16 @@ def _submission_settled(turn, page, record):
             return False
         matching.append(row)
 
-    # A rejected submission need never produce a turn. An observed turn,
-    # a returned draft or a second, incompatible receipt defeats that proof.
-    if any(row.get("dispatchState") == "rejected" for row in matching):
+    state = matching[0].get("dispatchState") if matching else None
+    if any(row.get("dispatchState") != state for row in matching):
+        return False
+    # A rejected submission need never produce a turn. An observed turn
+    # or a returned draft defeats that proof.
+    if state == "rejected":
         return (
-            not record and not turn.turn_item_id and not turn.opener_item_id
+            message_matched and not record and not turn.turn_item_id and not turn.opener_item_id
             and isinstance(page.get("items"), list)
-            and all(row.get("dispatchState") == "rejected" and not row.get("turnId") for row in matching)
+            and not any(row.get("turnId") for row in matching)
         )
     return record.get("state") in {"completed", "interrupted"}
 
