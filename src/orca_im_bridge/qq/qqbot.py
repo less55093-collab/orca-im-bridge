@@ -28,7 +28,7 @@ from yarl import URL
 from ..attachments import UnsafeAttachment, cache_attachment, read_attachment
 from ..config import TIMEOUT_ERRORS, atomic
 from ..config import deadline as timeout_scope
-from ..delivery import Progress
+from ..delivery import Progress, require_current
 from ..privacy import check
 
 TOKEN_URL = "https://bots.qq.com/app/getAppAccessToken"
@@ -435,6 +435,7 @@ class QQBot:
         self._http = self._cdn = self._resolver = None
 
     async def _request(self, method, url, route, *, body=None, token="", timeout=None):
+        require_current()
         headers = {"Authorization": f"QQBot {token}"} if token else {}
         kwargs = {"timeout": timeout} if timeout is not None else {}
         try:

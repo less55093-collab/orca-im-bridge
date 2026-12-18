@@ -1,13 +1,34 @@
 """Keep per-item progress while retrying a partially delivered response."""
 
+import contextlib
 import contextvars
 import hashlib
 from collections import OrderedDict
 
 item = contextvars.ContextVar("delivery_item", default=None)
+_guard = contextvars.ContextVar("bridge_operation_guard", default=None)
+
+
+@contextlib.contextmanager
+def guarded(check):
+    """Carry one verified operation through nested journal and transport calls."""
+    if check is not None:
+        check()
+    token = _guard.set(check)
+    try:
+        yield
+    finally:
+        _guard.reset(token)
+
+
+def require_current():
+    check = _guard.get()
+    if check is not None:
+        check()
 
 
 async def deliver(key, send, *args, **kwargs):
+    require_current()
     token = item.set(key)
     try:
         return await send(*args, **kwargs)

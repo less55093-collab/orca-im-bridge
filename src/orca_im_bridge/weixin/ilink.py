@@ -32,7 +32,7 @@ from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
 
 from ..attachments import cache_attachment, read_attachment
 from ..config import TIMEOUT_ERRORS, atomic, private_dir
-from ..delivery import Progress
+from ..delivery import Progress, require_current
 from ..filelock import FileLock
 
 logger = logging.getLogger("orca.weixin.ilink")
@@ -262,6 +262,7 @@ async def _api_request(
     body: Optional[str] = None,
 ) -> Dict[str, Any]:
     async def _do() -> Dict[str, Any]:
+        require_current()
         kwargs = {"data": body} if body is not None else {}
         async with getattr(session, method.lower())(
             f"{base_url.rstrip('/')}/{endpoint}", headers=headers, allow_redirects=False, **kwargs
@@ -372,6 +373,7 @@ async def _download_and_decrypt_media(
 
 async def _upload_ciphertext(session: aiohttp.ClientSession, *, ciphertext: bytes, upload_url: str) -> str:
     async def _do() -> str:
+        require_current()
         async with session.post(
             upload_url,
             allow_redirects=False,
@@ -1240,6 +1242,7 @@ class WeixinILinkClient:
                 cooldown = self._rate_limit_until - time.monotonic()
                 if cooldown > 0:
                     await asyncio.sleep(min(cooldown, 10.0))
+                require_current()
                 try:
                     resp = await self._send_items_raw(
                         to=chat_id,
@@ -1279,6 +1282,7 @@ class WeixinILinkClient:
                             f"iLink sendmessage error: ret={ret} errcode={errcode} errmsg={errmsg}"
                         )
                 except Exception as exc:
+                    require_current()
                     last_error = exc
                     if attempt >= self._send_chunk_retries:
                         break
@@ -1305,6 +1309,7 @@ class WeixinILinkClient:
             context_token = self.token_store.get(self.account_id, chat_id)
             key, ids = self._progress.begin(chat_id, text)
             for idx, chunk in enumerate(chunks):
+                require_current()
                 if idx < len(ids):
                     continue
                 cid = f"orca-wx-{uuid.uuid4().hex}"
@@ -1339,6 +1344,7 @@ class WeixinILinkClient:
         rawfilemd5 = hashlib.md5(plaintext).hexdigest()
         ciphertext = _aes128_ecb_encrypt(plaintext, aes_key)
 
+        require_current()
         upload_resp = await _api_post(
             self._send_session,
             base_url=self.base_url,
@@ -1365,6 +1371,7 @@ class WeixinILinkClient:
             raise RuntimeError(f"getUploadUrl failed: {upload_resp}")
 
         _assert_weixin_cdn_url(upload_url)
+        require_current()
         encrypted_query_param = await _upload_ciphertext(
             self._send_session, ciphertext=ciphertext, upload_url=upload_url
         )
@@ -1383,6 +1390,7 @@ class WeixinILinkClient:
         cid = f"orca-wx-media-{uuid.uuid4().hex}"
         retried_without_token = False
         while True:
+            require_current()
             resp = await self._send_items_raw(
                 to=chat_id, item_list=[item], context_token=context_token, client_id=cid
             )

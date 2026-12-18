@@ -15,7 +15,7 @@ from dataclasses import dataclass, replace
 from pathlib import Path
 
 from .config import ModelSpec, id_token, model_id, model_map, resolve
-from .delivery import deliver_menu
+from .delivery import deliver_menu, guarded, require_current
 from .discovery import local_host
 from .mobile import MENU_TTL, IdentityCheck, IdentityMismatch, ModelMenu, verify_model
 from .orca import ORCA_MISSING_AGENT_CODES, _orca_error_code
@@ -33,6 +33,13 @@ SWITCHING = "正在切换 Bot，这条消息未发送，请确认当前 Bot 后�
 
 class RouteError(RuntimeError):
     """Only safe, fixed messages may reach the phone or IPC client."""
+
+
+class VerificationLost(RouteError):
+    """A submitted operation can no longer be observed or mutated safely."""
+
+    def __init__(self):
+        super().__init__("会话核验状态已变化，上一轮仍待确认，请先发 /status 核对。")
 
 
 class ModelConflict(RouteError):
@@ -170,6 +177,13 @@ class Catalog:
             return ids[0] if len(ids) == 1 else None
 
         identity = identity or unique(name)
+        # Another candidate can contradict its own name/ID mapping. That
+        # cannot prove a move when the original home is still accounted for.
+        original_present = any(
+            isinstance(t, dict) and local_host(t) and t.get("worktreeId") == worktree
+            and t.get("botHome") is True and identity in (t.get("botId"), unique(t.get("bot")))
+            for t in trees
+        )
         for tree in trees:
             if not isinstance(tree, dict) or not local_host(tree):
                 continue
@@ -179,7 +193,10 @@ class Catalog:
             if (wid == worktree and not identity and name and isinstance(label, str)
                     and label.strip() and label != name):
                 raise IdentityMismatch("bot")
-            for owner in (tree.get("botId"), unique(label)):
+            owners = tree.get("botId"), unique(label)
+            if wid != worktree and original_present and all(owners) and owners[0] != owners[1]:
+                continue
+            for owner in owners:
                 if not identity or not isinstance(owner, str) or not re.fullmatch(r"[\w][\w.-]{0,199}", owner):
                     continue
                 if wid == worktree and owner != identity:
@@ -461,6 +478,16 @@ class BotSessions:
         if previous and previous not in state["sessions"].values():
             state.get("pending_operations", {}).pop(previous, None)
 
+    @staticmethod
+    def receipt(turn):
+        return {
+            "bot_id": turn.bot.id,
+            "worktree": turn.bot.worktree,
+            "native_sid": turn.native_sid,
+            "operation_id": turn.operation_id,
+            "marker": turn.marker,
+        }
+
     def journal_send(self, turn):
         # Write before spawning the RPC. A lost receipt or process exit leaves
         # only opaque identifiers, never the question or attachment paths.
@@ -470,13 +497,7 @@ class BotSessions:
         records = state.setdefault("pending_operations", {})
         if turn.store_sid in records:
             raise RouteError(PENDING)
-        records[turn.store_sid] = {
-            "bot_id": turn.bot.id,
-            "worktree": turn.bot.worktree,
-            "native_sid": turn.native_sid,
-            "operation_id": turn.operation_id,
-            "marker": turn.marker,
-        }
+        records[turn.store_sid] = self.receipt(turn)
         try:
             self.save()
         except BaseException:
@@ -488,8 +509,8 @@ class BotSessions:
             return
         records = self.peer(turn.peer_id).get("pending_operations", {})
         item = records.get(turn.store_sid)
-        if not item or item["operation_id"] != turn.operation_id or item["bot_id"] != turn.bot.id:
-            return
+        if item != self.receipt(turn):
+            raise VerificationLost()
         del records[turn.store_sid]
         try:
             self.save()
@@ -570,6 +591,20 @@ def use(bot):
         yield
     finally:
         current.reset(token)
+
+
+def operation(bridge, turn, *, live=True):
+    if not turn.bot:  # Embedded controllers have no persisted Bot route.
+        return contextlib.nullcontext()
+    return bridge.bots.observing(turn.peer_id, turn.store_sid, turn.native_sid, turn=turn, live=live)
+
+
+@contextlib.asynccontextmanager
+async def interrupting(bridge, turn):
+    if turn.bot:
+        await bridge.bots.check_turn(turn)
+    with operation(bridge, turn):
+        yield
 
 
 async def owns(cli, sid, *, check_missing=False):
@@ -829,6 +864,52 @@ class BotMenu:
         if self.revision[peer] != revision or self.store.peer(peer) is not state:
             raise RouteError(SWITCHING)
 
+    def observing(self, peer, sid, native, *, turn=None, live=False):
+        """Bind nested I/O to the exact verification, route and operation.
+
+        No new RPC is needed at each boundary. A pause, failed probe or
+        explicit reselection invalidates the whole observation, even A→B→A.
+        A fresh observation can only start after verifying the target again.
+        """
+        bot = current.get()
+        if not bot:
+            return contextlib.nullcontext()
+        state = self.store.peer(peer)
+        revision = self.revision[peer]
+        selected = state["active_model"]
+        keys = [k for k, value in state["sessions"].items() if value == sid]
+        if len(keys) != 1:
+            raise VerificationLost()
+        model = keys[0]
+        binding = deepcopy(state.get("model_bindings", {}).get(model))
+        key = lane(peer, native, bot)
+        expected = self.store.receipt(turn) if turn else None
+
+        def check():
+            if (
+                self.revision[peer] != revision
+                or self.store.peer(peer) is not state
+                or current.get() != bot
+                or state["active_model"] != selected
+                or state.get("model_paused")
+                or state.get("model_retry")
+                or state["sessions"].get(model) != sid
+                or state.get("model_bindings", {}).get(model) != binding
+                or (binding and binding.get("native_sid", native) != native)
+            ):
+                raise VerificationLost()
+            if turn is not None and (
+                turn.bot != bot
+                or turn.peer_id != peer
+                or turn.store_sid != sid
+                or self.store.receipt(turn) != expected
+                or state.get("pending_operations", {}).get(sid) != expected
+                or self.bridge._pending_orca.get(key) is not (turn if live else None)
+            ):
+                raise VerificationLost()
+
+        return guarded(check)
+
     def _isolate(self, peer, state):
         self.generation[peer] += 1
         self.rejected_before[peer] = self.generation[peer]
@@ -965,7 +1046,10 @@ class BotMenu:
                 state.pop("model_retry", None)
                 self.store.save()
                 if retry:
-                    self._changed(peer)
+                    # The outage already invalidated all earlier observations.
+                    # This is proof of the same target, not a new selection.
+                    # Concurrent arrivals must still run their own full check.
+                    self.retry.pop(peer, None)
                     self._diagnose(peer, "identity", "recovered")
             return actual
 
@@ -1126,7 +1210,9 @@ class BotMenu:
                 raise RouteError(UNAVAILABLE) from None
             if state:
                 self._guard(peer, state, revision)
-            with use(bot):
+            # A fresh phone/IPC request may have inherited an observer's
+            # context. Its own checks must not borrow the older operation.
+            with use(bot), guarded(None):
                 if verify_chat:
                     spec = self.store.get_active_spec(peer)
                     sid = self.store.peer(peer)["sessions"].get(spec.key)
@@ -1260,12 +1346,27 @@ class BotMenu:
                 return
             async with self.scope(peer, watcher=True):
                 native = await self.check_active(peer, self.store.get_active_spec(peer), sid)
-                if lane(peer, native, current.get()) in app._pending_orca or not await self.recovered(
-                    peer, current.get(), sid
-                ):
+                key = lane(peer, native, current.get())
+                pending = app._pending_orca.get(key)
+                if pending:
+                    # A late acknowledgement may have lost verification while
+                    # awaiting the host. Observe it without resending or stopping.
+                    task = app._interrupt_tasks.get(key)
+                    if (
+                        not pending.dispatch or not pending.dispatch.done()
+                        or (task and not task.done())
+                        or not await self.settled(pending)
+                    ):
+                        yield None
+                        return
+                    app._clear_pending_turn(key, pending)
+                    if task:
+                        app._forget_interrupt(key, task)
+                if not await self.recovered(peer, current.get(), sid):
                     yield None
                     return
-                yield state, model, sid, native
+                with self.observing(peer, sid, native):
+                    yield state, model, sid, native
 
     async def busy_session(self, peer, spec, choice):
         sid = self.store.peer(peer)["sessions"].get(spec.key)
@@ -1336,11 +1437,23 @@ class BotMenu:
         if not turn.bot:
             return
         peer = turn.peer_id
+        bot, sid, receipt = turn.bot, turn.store_sid, self.store.receipt(turn)
         if reason := self.blocked(peer):
             raise RouteError(reason)
         state, revision = self.store.peer(peer), self.revision[peer]
+
+        def guard():
+            self._guard(peer, state, revision)
+            if (
+                turn.bot != bot or turn.store_sid != sid or turn.peer_id != peer
+                or self.store.receipt(turn) != receipt
+                or state.get("pending_operations", {}).get(sid) != receipt
+            ):
+                raise VerificationLost()
+
+        guard()
         catalog = await self._catalog(peer)
-        self._guard(peer, state, revision)
+        guard()
         if current.get() != turn.bot or self.store.active(peer, catalog) != turn.bot:
             raise RouteError(UNAVAILABLE)
         if list(state["sessions"].values()).count(turn.store_sid) != 1:
@@ -1348,6 +1461,7 @@ class BotMenu:
         spec = self.store.get_active_spec(peer)
         if state["sessions"].get(spec.key) == turn.store_sid:
             await self.check_active(peer, spec, turn.store_sid, pane=turn.native_sid)
+            guard()
             return
         # A pending operation can belong to an inactive preset. Never use
         # proof about the current model to read or cancel the other one.
@@ -1356,24 +1470,23 @@ class BotMenu:
             if not active:
                 raise RouteError(PAUSED)
             await self.check_active(peer, spec, active)
-            revision = self.revision[peer]
+            guard()
         if await self.verified_source(peer, turn.store_sid) != turn.native_sid:
             raise RouteError(UNAVAILABLE)
-        self._guard(peer, state, revision)
+        guard()
 
     async def settled(self, turn):
         if not turn.bot:
             return False
         await self.check_turn(turn)
-        peer = turn.peer_id
-        state, revision = self.store.peer(peer), self.revision[peer]
-        page = await self.bridge._context_journal_page(turn.native_sid, limit=60)
-        self._guard(peer, state, revision)
-        if any(row.get("messageId") == turn.operation_id for row in page.get("queuedMessages") or []):
-            return False
-        record = await self.bridge._pending_record(turn, page)
-        self._guard(peer, state, revision)
-        return record.get("state") in {"completed", "interrupted"}
+        with operation(self.bridge, turn, live=turn.dispatch is not None):
+            page = await self.bridge._context_journal_page(turn.native_sid, limit=60)
+            require_current()
+            if any(row.get("messageId") == turn.operation_id for row in page.get("queuedMessages") or []):
+                return False
+            record = await self.bridge._pending_record(turn, page)
+            require_current()
+            return record.get("state") in {"completed", "interrupted"}
 
     async def recovered(self, peer, bot, sid=None):
         """Reconcile interrupted processes by observation only, never Stop or replay."""
@@ -1548,7 +1661,17 @@ class BotMenu:
                         locked = state.get("model_paused") or state.get("model_retry")
                         if locked and not sid:
                             raise RouteError(PAUSED)
-                        if not locked and (not sid or not await app._session_is_alive(sid)):
+                        # Keep ownership contradictions typed, including the
+                        # global show fallback for an absent roster entry.
+                        if sid and not locked:
+                            saved = state.get("model_bindings", {}).get(spec.key, {})
+                            existing = await owned_chat(
+                                self.cli, sid, check_missing=True, agent=spec.agent,
+                                expected_pane=saved.get("native_sid"),
+                            )
+                            if existing is None:
+                                sid = None
+                        if not sid:
                             spec = self.store.launch_spec(spec)
                             sid = await app._create_session(spec)
                             if spec.key == "default" and target.id != route["original"]:
@@ -1578,9 +1701,9 @@ class BotMenu:
                     else:
                         await send(peer, MODEL_REFUSED)
                     return
-                except ModelConflict as error:
+                except (ModelConflict, IdentityMismatch) as error:
                     if not changed:
-                        self.pause(peer, error.stage)
+                        self.pause(peer, error.stage if isinstance(error, ModelConflict) else "ownership")
                         await send(peer, PAUSED)
                     else:
                         await send(

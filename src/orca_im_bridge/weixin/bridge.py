@@ -22,7 +22,7 @@ from typing import Any, Dict, List, Optional, Tuple
 from .. import bots, ipc, maintenance
 from ..attachments import read_attachment
 from ..config import TIMEOUT_ERRORS, ModelSpec, deadline, model_map, resolve, runtime
-from ..delivery import deliver
+from ..delivery import deliver, guarded, require_current
 from ..mobile import HELP
 from ..orca import (
     ORCA_MISSING_AGENT_CODES,
@@ -122,7 +122,11 @@ async def run_orca_json(*args: str, timeout: float = 30.0, allow_error_json=Fals
 
 
 async def run_orca_native_json(method, params, *, timeout=15.0):
-    return await native_call(ORCA_BIN, bots.home(BOT_HOME), method, params, timeout=timeout)
+    require_current()
+    try:
+        return await native_call(ORCA_BIN, bots.home(BOT_HOME), method, params, timeout=timeout)
+    finally:
+        require_current()
 
 
 async def _run_orca_process(*args, **kwargs):
@@ -371,6 +375,7 @@ class OrcaWeixinBridge:
         try:
             if not await bots.owns(run_orca_json, session_id):
                 return ""
+            require_current()
             _, entries = await self._read_session_entries(session_id, limit=30)
         except Exception:
             return ""
@@ -894,6 +899,7 @@ class OrcaWeixinBridge:
 
         attachment_errors = []
         for fpath in files_to_send:
+            require_current()
             if turn is not None and turn.superseded:
                 if item_key is not None:
                     self._attachment_delivery.pop(item_key, None)
@@ -904,10 +910,13 @@ class OrcaWeixinBridge:
             try:
                 await self.wx.send_file(peer_id, fpath)
                 already_sent.add(fpath)
+            except bots.VerificationLost:
+                raise
             except Exception as exc:
                 logger.warning("Failed sending inline WX_FILE %s: %s", fpath, exc)
                 attachment_errors.append(f"⚠️ 附件发送失败：{name}")
 
+        require_current()
         # Avoid duplicate send if Bot already sent identical text via `wx-ctl send --text` in the last 15s
         h = _hash_text(cleaned)
         manual = self._recent_manual_hashes.get(peer_id, [])
@@ -922,6 +931,7 @@ class OrcaWeixinBridge:
         text = "\n\n".join(part for part in (cleaned, "\n".join(attachment_errors)) if part)
         if text and (turn is None or not turn.superseded):
             await deliver(item_key, self.wx.send_text, peer_id, text)
+            require_current()
         if item_key is not None:
             self._attachment_delivery.pop(item_key, None)
         return turn is None or not turn.superseded
@@ -971,6 +981,7 @@ class OrcaWeixinBridge:
                     self._forget_interrupt(key, task)
 
     def _clear_pending_turn(self, key: bots.Lane, turn: WeixinTurn) -> None:
+        require_current()
         if self._pending_orca.get(key) is turn:
             self.store.forget_send(turn)
             del self._pending_orca[key]
@@ -1006,9 +1017,15 @@ class OrcaWeixinBridge:
             self.bots.guard_batch(peer_id, batch)
 
             peer = self.store.peer(peer_id)
-            baseline_page = await self._context_journal_page(turn.native_sid, limit=100)
-            if self._ensure_delivery_baseline(peer, session_id, baseline_page.get("items") or []):
-                self.store.save()
+            # The target can lose verification during a baseline page or
+            # alias lookup, before there is a send operation to track.
+            def check_batch():
+                self.bots.guard_batch(peer_id, batch)
+
+            with guarded(check_batch):
+                baseline_page = await self._context_journal_page(turn.native_sid, limit=100)
+                if self._ensure_delivery_baseline(peer, session_id, baseline_page.get("items") or []):
+                    self.store.save()
             prev_sid = str(peer.get("pending_handoff_from") or "").strip()
             handoff_context = ""
             if (
@@ -1016,9 +1033,10 @@ class OrcaWeixinBridge:
                 and await self.bots.verified_source(peer_id, prev_sid)
             ):
                 await self.bots.check_active(peer_id, spec, session_id, pane=native)
-                self.bots.guard_batch(peer_id, batch)
-                handoff_context = await self._build_recent_context_snippet(prev_sid)
+                with guarded(check_batch):
+                    handoff_context = await self._build_recent_context_snippet(prev_sid)
 
+            check_batch()
             text = self._compose_orca_envelope(
                 peer_id=peer_id,
                 turn_id=turn.marker,
@@ -1027,8 +1045,9 @@ class OrcaWeixinBridge:
                 handoff_context=handoff_context,
             )
             page = await self._context_journal_page(turn.native_sid, limit=1)
+            check_batch()
             await self.bots.check_active(peer_id, spec, session_id, pane=native)
-            self.bots.guard_batch(peer_id, batch)
+            check_batch()
             if turn.superseded:
                 return
             params = _native_mutation(
@@ -1050,23 +1069,28 @@ class OrcaWeixinBridge:
             self._pending_orca[key] = turn
             # Killing the local send client could hide a committed send. The
             # retirement task can look it up even while this receipt is in flight.
-            receipt = await asyncio.shield(turn.dispatch)
-            if turn.superseded:
-                return
-            value = receipt.get("value") or {}
-            if receipt.get("ok") is not True or value.get("clientMessageId") != turn.operation_id:
-                if self._send_refused(receipt):
-                    self._clear_pending_turn(key, turn)
-                refusal = receipt.get("refusal") or {}
-                raise RuntimeError(refusal.get("message") or "Orca 未确认微信消息投递。")
+            with bots.operation(self, turn):
+                try:
+                    receipt = await asyncio.shield(turn.dispatch)
+                finally:
+                    require_current()
+                if turn.superseded:
+                    return
+                value = receipt.get("value") or {}
+                if receipt.get("ok") is not True or value.get("clientMessageId") != turn.operation_id:
+                    if self._send_refused(receipt):
+                        self._clear_pending_turn(key, turn)
+                    refusal = receipt.get("refusal") or {}
+                    raise RuntimeError(refusal.get("message") or "Orca 未确认微信消息投递。")
 
-            logger.info(
-                "Dispatched Weixin turn %s -> Orca session %s (%s)", turn.marker, session_id, spec.key
-            )
-            result, replies = await self._wait_for_turn_reply(turn)
-            if turn.superseded:
-                return
-            self._clear_pending_turn(key, turn)
+                logger.info(
+                    "Dispatched Weixin turn %s -> Orca session %s (%s)", turn.marker, session_id, spec.key
+                )
+                result, replies = await self._wait_for_turn_reply(turn)
+                require_current()
+                if turn.superseded:
+                    return
+                self._clear_pending_turn(key, turn)
             if result == "failure":
                 raise RuntimeError("Orca 未成功完成本轮回复，请在 Orca 查看会话。")
             if (
@@ -1080,6 +1104,10 @@ class OrcaWeixinBridge:
                 self.store.save()
             if not replies:
                 logger.warning("Turn %s finished with empty reply on session %s", turn.marker, session_id)
+        except bots.VerificationLost:
+            # Leave both receipts intact. Only a newly verified observer
+            # may reconcile an operation already submitted to the host.
+            turn.batch = []
         except Exception as exc:
             turn.batch = []  # Supersession during the notice must never requeue a rejected batch.
             if not isinstance(exc, (bots.ModelUnavailable, bots.ModelConflict)):
@@ -1197,6 +1225,7 @@ class OrcaWeixinBridge:
         ):
             return False
         text = await self._assistant_item_text(native_sid, item)
+        require_current()
         is_only_no_reply = _is_no_reply(text)
         text = _strip_no_reply_suffix(text)
         if is_only_no_reply or (not text and _is_no_reply(_journal_text(item, "assistant"))):
@@ -1217,6 +1246,7 @@ class OrcaWeixinBridge:
             turn=turn,
             item_key=(sid, item_id),
         )
+        require_current()
         if sent and (turn is None or not turn.superseded):
             delivered.append(item_id)
             del delivered[:-DELIVERED_ASSISTANT_ITEM_LIMIT]
@@ -1332,10 +1362,9 @@ class OrcaWeixinBridge:
 
     async def _interrupt_turn(self, key: bots.Lane, turn: WeixinTurn) -> None:
         try:
-            async with deadline(INTERRUPT_TIMEOUT_SECONDS):
-                if turn.bot:
-                    await self.bots.check_turn(turn)
+            async with deadline(INTERRUPT_TIMEOUT_SECONDS), bots.interrupting(self, turn):
                 while True:
+                    require_current()
                     dispatch = turn.dispatch
                     if (
                         turn.cancel_params is None
@@ -1346,7 +1375,9 @@ class OrcaWeixinBridge:
                         if dispatch.exception() is None and self._send_refused(dispatch.result()):
                             break
                     page = await self._context_journal_page(turn.native_sid, limit=60)
+                    require_current()
                     record = await self._find_weixin_turn(turn, page)
+                    require_current()
                     state = record.get("state")
                     if state == "running" and record.get("turnId") and not turn.stop_accepted:
                         if turn.cancel_params is None:
@@ -1362,6 +1393,7 @@ class OrcaWeixinBridge:
                         # original and does not apply it a second time.
                         params = turn.cancel_params
                         result = await run_orca_native_json("agentSession.cancel", params)
+                        require_current()
                         value = result.get("value") or {}
                         if result.get("ok") is not True or value.get("turnId") != params["turnId"]:
                             raise RuntimeError("Orca 未确认上一轮的取消操作。")
@@ -1377,6 +1409,7 @@ class OrcaWeixinBridge:
                             {"messageId": turn.operation_id},
                         )
                         result = await run_orca_native_json("agentSession.queuedMessageDelete", params)
+                        require_current()
                         value = result.get("value") or {}
                         if (
                             result.get("ok") is True
@@ -1402,10 +1435,11 @@ class OrcaWeixinBridge:
                     if rejected and not queued and not record:
                         break
                     await asyncio.sleep(INTERRUPT_POLL_SECONDS)
+                self._clear_pending_turn(key, turn)
+        except bots.VerificationLost:
+            raise
         except Exception as exc:
             raise RuntimeError("无法确认上一轮已经停止，未投递这条微信消息。") from exc
-
-        self._clear_pending_turn(key, turn)
 
     async def _wait_for_turn_reply(self, turn: WeixinTurn) -> Tuple[str, List[str]]:
         delivered_ids: List[str] = []
@@ -1415,8 +1449,13 @@ class OrcaWeixinBridge:
                 read_failures = 0
                 while True:
                     try:
+                        require_current()
                         page = await self._context_journal_page(turn.native_sid, limit=60)
+                        require_current()
                         record = await self._find_weixin_turn(turn, page)
+                        require_current()
+                    except bots.VerificationLost:
+                        raise
                     except Exception:
                         read_failures += 1
                         if read_failures >= 3:
@@ -1488,6 +1527,7 @@ class OrcaWeixinBridge:
                         attempt_error = None
                         for attempt in range(3):
                             try:
+                                require_current()
                                 await self._deliver_items(
                                     turn.peer_id,
                                     turn.store_sid or turn.native_sid,
@@ -1500,6 +1540,8 @@ class OrcaWeixinBridge:
                                 )
                                 attempt_error = None
                                 break
+                            except bots.VerificationLost:
+                                raise
                             except Exception as exc:
                                 attempt_error = exc
                                 if attempt == 2:
@@ -1695,7 +1737,7 @@ class OrcaWeixinBridge:
                                 )
             except asyncio.CancelledError:
                 break
-            except (bots.ModelUnavailable, bots.ModelConflict):
+            except (bots.ModelUnavailable, bots.ModelConflict, bots.VerificationLost):
                 continue  # The shared verifier logs fixed, rate-limited reasons.
             except Exception as exc:
                 logger.debug("async watcher error (%s)", type(exc).__name__)
