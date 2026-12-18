@@ -31,6 +31,7 @@ from ..orca import (
     _journal_turn,
     _native_mutation,
     _orca_error_code,
+    check_native_start,
     native_call,
     run_process,
 )
@@ -103,6 +104,8 @@ class WeixinTurn:
     native_sid: str = ""
     store_sid: str = ""
     operation_id: str = ""
+    dispatch_started: bool = False
+    reconcile_only: bool = False
     dispatch: Optional[asyncio.Task[Dict[str, Any]]] = None
     turn_item_id: str = ""
     opener_item_id: str = ""
@@ -122,11 +125,14 @@ async def run_orca_json(*args: str, timeout: float = 30.0, allow_error_json=Fals
 
 
 async def run_orca_native_json(method, params, *, timeout=15.0):
-    require_current()
+    check_native_start(method)
     try:
         return await native_call(ORCA_BIN, bots.home(BOT_HOME), method, params, timeout=timeout)
     finally:
-        require_current()
+        # The submitting context handles the send receipt. Never mask the
+        # adapter's proof that a stale request did not reach the host.
+        if method != "agentSession.send":
+            require_current()
 
 
 async def _run_orca_process(*args, **kwargs):
@@ -230,7 +236,7 @@ class OrcaWeixinBridge:
         def finished(completed: asyncio.Task[Any]) -> None:
             self._turn_tasks.discard(completed)
             if not completed.cancelled() and (error := completed.exception()) is not None:
-                logger.debug("Weixin background task %s failed: %s", completed.get_name(), error)
+                logger.debug("Weixin background task %s failed (%s)", completed.get_name(), type(error).__name__)
 
         task.add_done_callback(finished)
 
@@ -285,7 +291,7 @@ class OrcaWeixinBridge:
         self._running = False
         tasks = list(self._turn_tasks)
         for task in tasks:
-            if not task.done() and not task.cancelling():
+            if not task.done() and not getattr(task, "cancelling", lambda: 0)():
                 task.cancel()
         if self._watcher_task and not self._watcher_task.done():
             self._watcher_task.cancel()
@@ -764,7 +770,10 @@ class OrcaWeixinBridge:
             if peer_id not in self._debounce_tasks:
                 self._schedule_flush(peer_id)
         key = bots.lane(peer_id, turn.native_sid, turn.bot)
-        if self._pending_orca.get(key) is turn and key not in self._interrupt_tasks:
+        if (
+            self._pending_orca.get(key) is turn and key not in self._interrupt_tasks
+            and turn.dispatch_started and not turn.reconcile_only
+        ):
             self._start_interrupt(key, turn)
         if not turn.stopping:
             task.cancel()
@@ -948,7 +957,9 @@ class OrcaWeixinBridge:
         self._track_turn_task(task)
 
         def forget_settled(completed: asyncio.Task[None]) -> None:
-            if self._pending_orca.get(key) is not turn:
+            if completed.cancelled() or isinstance(completed.exception(), bots.VerificationLost):
+                turn.reconcile_only = True
+            if self._pending_orca.get(key) is not turn or turn.reconcile_only:
                 self._forget_interrupt(key, completed)
 
         task.add_done_callback(forget_settled)
@@ -960,6 +971,8 @@ class OrcaWeixinBridge:
         for old_key, previous in list(self._pending_orca.items()):
             if old_key[0] != key[0] or old_key == key or old_key[2:] != key[2:]:
                 continue
+            if previous.reconcile_only or not previous.dispatch_started:
+                continue
             if previous.bot and previous.store_sid not in self.store.peer(key[0])["sessions"].values():
                 continue
             task = self._interrupt_tasks.get(old_key)
@@ -969,6 +982,11 @@ class OrcaWeixinBridge:
 
         previous = self._pending_orca.get(key)
         task = self._interrupt_tasks.get(key)
+        if task is not None and (task.done() or previous is None):
+            self._forget_interrupt(key, task)
+            task = None
+        if previous is not None and (previous.reconcile_only or not previous.dispatch_started):
+            raise bots.RouteError(bots.PENDING)
         if previous is not None and task is None:
             task = self._start_interrupt(key, previous)
         if task is not None:
@@ -976,6 +994,10 @@ class OrcaWeixinBridge:
                 # A third incoming message can cancel this waiter. The old Stop
                 # still owns the barrier until the next waiter joins it.
                 await asyncio.shield(task)
+            except asyncio.CancelledError:
+                if task.cancelled() and not self._stopping:
+                    raise bots.RouteError(bots.PENDING) from None
+                raise
             finally:
                 if task.done():
                     self._forget_interrupt(key, task)
@@ -1059,30 +1081,11 @@ class OrcaWeixinBridge:
                     "body": {"kind": "message", "role": "user", "blocks": [{"type": "text", "text": text}]},
                 },
             )
-            turn.operation_id = params["envelope"]["clientOperationId"]
-            self.store.journal_send(turn)
-            turn.dispatch = asyncio.create_task(
-                run_orca_native_json("agentSession.send", params, timeout=45.0),
-                name="weixin-native-send",
-            )
-            self._track_turn_task(turn.dispatch)
-            self._pending_orca[key] = turn
-            # Killing the local send client could hide a committed send. The
-            # retirement task can look it up even while this receipt is in flight.
-            with bots.operation(self, turn):
-                try:
-                    receipt = await asyncio.shield(turn.dispatch)
-                finally:
-                    require_current()
+            async with bots.submitting(
+                self, key, turn, params, run_orca_native_json, self.wx.send_text, "weixin-native-send"
+            ):
                 if turn.superseded:
                     return
-                value = receipt.get("value") or {}
-                if receipt.get("ok") is not True or value.get("clientMessageId") != turn.operation_id:
-                    if self._send_refused(receipt):
-                        self._clear_pending_turn(key, turn)
-                    refusal = receipt.get("refusal") or {}
-                    raise RuntimeError(refusal.get("message") or "Orca 未确认微信消息投递。")
-
                 logger.info(
                     "Dispatched Weixin turn %s -> Orca session %s (%s)", turn.marker, session_id, spec.key
                 )
@@ -1105,9 +1108,13 @@ class OrcaWeixinBridge:
             if not replies:
                 logger.warning("Turn %s finished with empty reply on session %s", turn.marker, session_id)
         except bots.VerificationLost:
-            # Leave both receipts intact. Only a newly verified observer
-            # may reconcile an operation already submitted to the host.
             turn.batch = []
+            if not turn.operation_id:
+                # This batch lost the previous operation's waiter. It never
+                # had a send of its own, so its caller needs a refusal.
+                raise bots.RouteError(bots.UNSENT) from None
+            if turn.dispatch_started:
+                turn.reconcile_only = True
         except Exception as exc:
             turn.batch = []  # Supersession during the notice must never requeue a rejected batch.
             if not isinstance(exc, (bots.ModelUnavailable, bots.ModelConflict)):

@@ -16,7 +16,7 @@ def guarded(check):
         check()
     token = _guard.set(check)
     try:
-        yield
+        yield check
     finally:
         _guard.reset(token)
 

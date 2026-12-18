@@ -13,9 +13,24 @@ import uuid
 from pathlib import Path
 from typing import Any, Dict, Optional, Tuple
 
+from .delivery import require_current
+
 logger = logging.getLogger("orca.im")
 ORCA_PIPE_DRAIN_TIMEOUT_SECONDS = 3.0
 ORCA_PROCESS_EXIT_TIMEOUT_SECONDS = 1.0
+
+
+class NotSubmitted(RuntimeError):
+    """The send client was never given the request on stdin."""
+
+
+def check_native_start(method):
+    try:
+        require_current()
+    except Exception:
+        if method == "agentSession.send":
+            raise NotSubmitted() from None
+        raise
 
 
 def creation_flags():
@@ -31,7 +46,7 @@ async def native_call(
     # runtime client to call the same structured RPC as the chat composer.
     resolved = Path(binary).resolve()
     if len(resolved.parents) < 3:
-        raise RuntimeError("Expected Orca application CLI path")
+        raise NotSubmitted("Expected Orca application CLI path")
     contents = resolved.parents[2]
     electron = contents / "Orca.exe" if sys.platform == "win32" else contents / "MacOS/Orca"
     client = (
@@ -40,7 +55,7 @@ async def native_call(
         / "app.asar.unpacked/out/cli/runtime/client.js"
     )
     if not electron.is_file() or not client.is_file():
-        raise RuntimeError("当前 Orca 安装中找不到原生会话命令客户端。")
+        raise NotSubmitted("当前 Orca 安装中找不到原生会话命令客户端。")
     script = """
 const { readFileSync } = require('node:fs');
 const { RuntimeClient } = require(process.argv[1]);
@@ -78,8 +93,11 @@ async def run_process(
     if input_bytes is not None:
         env.pop("NODE_OPTIONS", None)
         env["ELECTRON_RUN_AS_NODE"] = "1"
-    spawn = asyncio.create_task(
-        asyncio.create_subprocess_exec(
+
+    async def launch():
+        if input_bytes is not None:
+            check_native_start(label)
+        return await asyncio.create_subprocess_exec(
             *argv,
             cwd=str(home),
             creationflags=creation_flags(),
@@ -88,18 +106,52 @@ async def run_process(
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.PIPE,
         )
-    )
+
+    spawn = asyncio.create_task(launch())
     try:
         proc = await asyncio.shield(spawn)
+    except OSError:
+        if label == "agentSession.send":
+            raise NotSubmitted() from None
+        raise
     except asyncio.CancelledError:
         # Creation can finish after the caller is cancelled, with a child already running.
         with contextlib.suppress(Exception):
             await _kill_orca_process(await spawn)
+        if label == "agentSession.send":
+            raise NotSubmitted() from None
         raise
+
+    input_started = False
+
+    async def communicate():
+        nonlocal input_started
+        # Both spawn and wait_for can yield. The native client waits for
+        # stdin before making its RPC, so a stale request is still avoidable.
+        try:
+            if input_bytes is not None:
+                check_native_start(label)
+        except Exception:
+            await _kill_orca_process(proc)
+            raise
+        if input_bytes is not None:
+            # communicate(input) schedules a separate stdin feeder. Place
+            # the first write in this same event-loop turn as the check.
+            input_started = True
+            try:
+                proc.stdin.write(input_bytes)
+                proc.stdin.close()
+            except Exception:
+                await _kill_orca_process(proc)
+                raise
+        return await proc.communicate()
+
     try:
-        stdout_b, _ = await asyncio.wait_for(proc.communicate(input_bytes), timeout=timeout)
+        stdout_b, _ = await asyncio.wait_for(communicate(), timeout=timeout)
     except (asyncio.TimeoutError, asyncio.CancelledError) as exc:
         await _kill_orca_process(proc)
+        if label == "agentSession.send" and not input_started:
+            raise NotSubmitted() from None
         if isinstance(exc, asyncio.CancelledError):
             raise
         raise RuntimeError(f"{label} timed out after {timeout}s") from exc

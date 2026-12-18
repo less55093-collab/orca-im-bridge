@@ -18,10 +18,12 @@ from .config import ModelSpec, id_token, model_id, model_map, resolve
 from .delivery import deliver_menu, guarded, require_current
 from .discovery import local_host
 from .mobile import MENU_TTL, IdentityCheck, IdentityMismatch, ModelMenu, verify_model
-from .orca import ORCA_MISSING_AGENT_CODES, _orca_error_code
+from .orca import ORCA_MISSING_AGENT_CODES, NotSubmitted, _orca_error_code
 
 UNAVAILABLE = "无法确认本机 Bot，请发 /bot 刷新后重试。"
-PENDING = "上一轮尚未确认结束。请稍后重试，或用 /new 另开会话后再切换。"
+PENDING = "上一轮尚未确认结束，本条消息未发送。请稍后重试，或用 /new 另开会话后再切换。"
+UNSENT = "本条消息和附件未发送。请先发 /status 核对当前会话，确认后再重发。"
+UNCONFIRMED = "本轮投递结果未确认，已保留跟踪。请先在 Orca 核对，避免重复发送。"
 RESTORE = "原 Bot 暂不可用或无法核实归属。请先在 Orca 恢复原 Bot，核对工作区后发 /bot 重试。"
 PAUSED = "模型会话无法核实，已暂停转发，消息未发送。请发 /model 核对后重新选择，或发 /new 序号 新建。"
 MODEL_REFUSED = "目标会话的模型无法核实，已保留原选择，消息未发送。请发 /model 核对后用 /new 序号 新建。"
@@ -507,15 +509,26 @@ class BotSessions:
     def forget_send(self, turn):
         if turn.bot is None:
             return
-        records = self.peer(turn.peer_id).get("pending_operations", {})
-        item = records.get(turn.store_sid)
-        if item != self.receipt(turn):
+        self.forget_receipt(turn.peer_id, turn.store_sid, self.receipt(turn))
+
+    def forget_receipt(self, peer, sid, expected):
+        # The route may have changed while a queued child was waiting to
+        # start. Address the original Bot, never the newly active selection.
+        route = self.routes.get(peer)
+        identity = expected["bot_id"]
+        if not route or route["original"] == identity:
+            state = self.data["peers"].get(peer, {})
+        else:
+            state = route["others"].get(identity, {}).get("state", {})
+        records = state.get("pending_operations", {})
+        item = records.get(sid)
+        if item != expected:
             raise VerificationLost()
-        del records[turn.store_sid]
+        del records[sid]
         try:
             self.save()
         except BaseException:
-            records[turn.store_sid] = item
+            records[sid] = item
             raise
 
     def stage(self, peer, target, catalog):
@@ -600,11 +613,130 @@ def operation(bridge, turn, *, live=True):
 
 
 @contextlib.asynccontextmanager
+async def submitting(bridge, key, turn, params, native, notice, name):
+    """Journal first, then bind the child and its waiter to the same proof."""
+    if key in bridge._pending_orca:
+        raise RouteError(PENDING)
+    peer, sid = key[0], turn.store_sid
+    turn.operation_id = params["envelope"]["clientOperationId"]
+    waiter = None
+    expected = bridge.store.receipt(turn) if turn.bot else None
+    bridge.store.journal_send(turn)
+    bridge._pending_orca[key] = turn
+
+    def ready():
+        if verify is not None:
+            verify()
+        envelope = params["envelope"]
+        if (
+            turn.superseded or getattr(bridge, "_stopping", False)
+            or (waiter is not None and waiter.cancelled())
+            or turn.operation_id != envelope.get("clientOperationId")
+            or turn.native_sid != envelope.get("sessionId")
+        ):
+            raise VerificationLost()
+
+    async def send():
+        # The same check reaches the adapter's spawn and stdin tasks.
+        with guarded(ready):
+            turn.dispatch_started = True
+            try:
+                return await native("agentSession.send", params, timeout=45.0)
+            except NotSubmitted:
+                turn.dispatch_started = False
+                raise VerificationLost() from None
+
+    def confirmed(receipt):
+        value = receipt.get("value") if isinstance(receipt, dict) else None
+        return (
+            isinstance(value, dict) and receipt.get("ok") is True
+            and value.get("clientMessageId") == turn.operation_id
+        )
+
+    def finished(task):
+        # Also runs on cancellation before the coroutine's first instruction,
+        # and when the foreground waiter has already been superseded.
+        if turn.dispatch_started:
+            if task.cancelled() or task.exception() is not None or not confirmed(task.result()):
+                turn.reconcile_only = True
+            return
+        turn.batch = []
+        try:
+            if expected:
+                bridge.store.forget_receipt(peer, sid, expected)
+        except VerificationLost:
+            pass  # A newer operation owns the record.
+        except Exception:
+            logger.warning("Could not persist cleanup of an unsubmitted operation")
+        if bridge._pending_orca.get(key) is turn and turn.dispatch is task:
+            del bridge._pending_orca[key]
+        if not getattr(bridge, "_stopping", False):
+            # This fixed notice belongs to the channel, not the stale Bot.
+            with use(None), guarded(None):
+                bridge._track_turn_task(asyncio.create_task(notice(peer, UNSENT)))
+
+    try:
+        with operation(bridge, turn) as verify:
+            # create_task copies the context NOW. The child checks it again
+            # when actually scheduled, before it enters the native adapter.
+            pending = send()
+            try:
+                turn.dispatch = asyncio.create_task(pending, name=name)
+            except BaseException as error:
+                pending.close()
+                if isinstance(error, Exception):
+                    raise VerificationLost() from None
+                raise
+            turn.dispatch.add_done_callback(finished)
+            bridge._track_turn_task(turn.dispatch)
+            waiter = asyncio.shield(turn.dispatch)
+            try:
+                receipt = await waiter
+            except asyncio.CancelledError:
+                if not turn.dispatch_started:
+                    turn.dispatch.cancel()
+                elif turn.dispatch.cancelled() and not getattr(bridge, "_stopping", False):
+                    require_current()
+                    raise RouteError(UNCONFIRMED) from None
+                elif not turn.superseded:
+                    turn.reconcile_only = True
+                raise
+            except Exception:
+                if not turn.dispatch_started:
+                    raise VerificationLost() from None
+                require_current()
+                raise RouteError(UNCONFIRMED) from None
+            require_current()
+            if not confirmed(receipt):
+                if isinstance(receipt, dict) and bridge._send_refused(receipt):
+                    bridge._clear_pending_turn(key, turn)
+                    raise RouteError(UNSENT)
+                turn.reconcile_only = True
+                raise RouteError(UNCONFIRMED)
+            yield
+    finally:
+        if turn.dispatch is None:
+            finished(None)
+
+
+@contextlib.asynccontextmanager
 async def interrupting(bridge, turn):
-    if turn.bot:
-        await bridge.bots.check_turn(turn)
-    with operation(bridge, turn):
-        yield
+    # Stops may be spawned from a different foreground operation. Do not
+    # inherit its authorization, and never mutate a quarantined operation.
+    with guarded(None):
+        if turn.reconcile_only:
+            raise VerificationLost()
+        if turn.bot:
+            await bridge.bots.check_turn(turn)
+        with operation(bridge, turn) as verify:
+            def check():
+                if turn.reconcile_only:
+                    raise VerificationLost()
+                if verify is not None:
+                    verify()
+
+            with guarded(check):
+                yield
 
 
 async def owns(cli, sid, *, check_missing=False):
@@ -913,6 +1045,11 @@ class BotMenu:
     def _isolate(self, peer, state):
         self.generation[peer] += 1
         self.rejected_before[peer] = self.generation[peer]
+        for lane_key, turn in self.bridge._pending_orca.items():
+            if lane_key[0] == peer:
+                # Once invalidated, observe only. A new prompt is not
+                # permission to cancel or withdraw this operation.
+                turn.reconcile_only = True
         state["pending_handoff_from"] = None
         if hasattr(self.bridge, "wx"):
             state["scoped_quotes"] = True
@@ -1498,8 +1635,17 @@ class BotMenu:
                 continue
             if not bot or row["bot_id"] != bot.id or row["worktree"] != bot.worktree:
                 return False
-            if lane(peer, row["native_sid"], bot) in self.bridge._pending_orca:
-                # Live turns retain the normal interrupt/receipt barrier.
+            key = lane(peer, row["native_sid"], bot)
+            live = self.bridge._pending_orca.get(key)
+            if live:
+                if live.reconcile_only:
+                    if not live.dispatch or not live.dispatch.done():
+                        return False
+                    with use(bot):
+                        if not await self.settled(live):
+                            return False
+                        self.bridge._clear_pending_turn(key, live)
+                # Healthy turns retain the normal interrupt/receipt barrier.
                 continue
             turn = self.bridge.turn_type(
                 peer_id=peer,
