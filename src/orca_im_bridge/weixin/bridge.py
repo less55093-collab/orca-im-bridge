@@ -249,8 +249,14 @@ class OrcaWeixinBridge:
         p = self.store.peer(owner_uid)
         if p.get("model_paused") or p.get("model_retry"):
             return
+        # Pending operations are reconciled by the model-checked watcher.
+        # Startup must not read their journal or initialize a cursor first.
+        pending = p.get("pending_operations", {})
         initial_sid = str(self.config.get("initial_session_id") or "").strip()
-        if initial_sid and self.store.original(owner_uid) and not p["sessions"].get(DEFAULT_MODEL_KEY):
+        if (
+            initial_sid and initial_sid not in pending and self.store.original(owner_uid)
+            and not p["sessions"].get(DEFAULT_MODEL_KEY)
+        ):
             if await self._session_is_alive(initial_sid):
                 p["sessions"][DEFAULT_MODEL_KEY] = initial_sid
                 _, last_text = await self._read_session_state_and_last_assistant(initial_sid)
@@ -258,7 +264,7 @@ class OrcaWeixinBridge:
                     p["last_seen_assistant_hash"][initial_sid] = _hash_text(last_text)
                 self.store.save()
         for sid in set(p["sessions"].values()):
-            if not sid or not isinstance(sid, str):
+            if not sid or not isinstance(sid, str) or sid in pending:
                 continue
             try:
                 if not await bots.owns(run_orca_json, sid):
@@ -339,11 +345,10 @@ class OrcaWeixinBridge:
         bots.verify_places(target)
         if not places:
             return sid
-        pane_key = str(places[0].get("paneKey") or "")
-        match = re.fullmatch(r"structured-agent-session-(.+):[0-9a-f-]{36}", pane_key)
-        if not match:
+        pane = bots.pane_id(places[0])
+        if not pane:
             raise RuntimeError("无法确认当前 Orca 会话地址，请在 Orca 打开该会话后重试。")
-        return match[1]
+        return pane
 
     async def _resolve_native_session(self, sid: str) -> str:
         show = await run_orca_json("agent", "show", f"orca_session_id:{sid}")
@@ -992,11 +997,13 @@ class OrcaWeixinBridge:
         self._busy_peers.add(peer_id)
         try:
             session_id, spec, native = await self.bots.session_for(peer_id, batch)
+            self.bots.guard_batch(peer_id, batch)
             self._active_turns[session_id] += 1
             turn.store_sid = session_id
             turn.native_sid = native
             key = bots.lane(peer_id, turn.native_sid, turn.bot)
             await self._settle_previous_turn(key)
+            self.bots.guard_batch(peer_id, batch)
 
             peer = self.store.peer(peer_id)
             baseline_page = await self._context_journal_page(turn.native_sid, limit=100)
@@ -1009,6 +1016,7 @@ class OrcaWeixinBridge:
                 and await self.bots.verified_source(peer_id, prev_sid)
             ):
                 await self.bots.check_active(peer_id, spec, session_id, pane=native)
+                self.bots.guard_batch(peer_id, batch)
                 handoff_context = await self._build_recent_context_snippet(prev_sid)
 
             text = self._compose_orca_envelope(
@@ -1020,6 +1028,7 @@ class OrcaWeixinBridge:
             )
             page = await self._context_journal_page(turn.native_sid, limit=1)
             await self.bots.check_active(peer_id, spec, session_id, pane=native)
+            self.bots.guard_batch(peer_id, batch)
             if turn.superseded:
                 return
             params = _native_mutation(

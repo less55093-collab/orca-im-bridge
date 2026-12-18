@@ -9,7 +9,7 @@ import test_bot_receipts as receipts
 import test_bot_routing as routing
 from test_qqbot import PEER
 
-from orca_im_bridge import config
+from orca_im_bridge import bots, config
 from orca_im_bridge.qq import bridge as qq
 from orca_im_bridge.weixin import bridge as wx
 
@@ -235,7 +235,13 @@ class IdentityTests(unittest.IsolatedAsyncioTestCase):
             self.no_dispatch()
             self.assertTrue(app.store.peer(PEER)["pending_operations"])
             r.owners[logical] = r.trees[1]["path"]
-            self.assertEqual(await self.send(app, "/bot Alpha recovered"), "answer")
+            # Missing roster membership alone is inconclusive. Recovery
+            # must respect the same backoff as phone and watcher probes.
+            self.assertEqual(await self.send(app, "/bot Alpha too-soon"), bots.RETRY)
+            self.assertFalse(r.rpc)
+            with patch.object(bots, "time", wraps=bots.time) as clock:
+                clock.monotonic.return_value = app.bots.retry[PEER][1]
+                self.assertEqual(await self.send(app, "/bot Alpha recovered"), "answer")
             self.assertEqual(r.sent()[-1][0], r.trees[0]["path"])
             self.assertEqual([m for _, m, _ in self.writes()], ["agentSession.send"])
 

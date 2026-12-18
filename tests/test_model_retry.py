@@ -19,6 +19,7 @@ class RetryTests(unittest.IsolatedAsyncioTestCase):
     drain = reuse.ReuseTests.drain
     gateway = reuse.ReuseTests.gateway
     writes = reuse.ReuseTests.writes
+    park = reuse.ReuseTests.park
     reset_trace = reuse.ReuseTests.reset_trace
     no_dispatch = reuse.ReuseTests.no_dispatch
     assert_target = reuse.ReuseTests.assert_target
@@ -43,6 +44,205 @@ class RetryTests(unittest.IsolatedAsyncioTestCase):
     async def watch(self, app):
         async with app.bots.watching(PEER) as target:
             return target
+
+    async def outage(self, app):
+        with patch.object(self.runtime, "native", side_effect=TimeoutError):
+            self.assertEqual((await app._dispatch_ipc("status", {}))["error"], bots.RETRY)
+        self.now.return_value += 2
+        self.assertTrue((await app._dispatch_ipc("status", {}))["ok"])
+
+    async def test_mixed_evidence_latches_conflict_before_incomplete_fields(self):
+        for app, module in self.channels():
+            await self.seed(app)
+            for field in ("model", "agent", "worktreeId", "botId", "orcaSessionId", "sessionId"):
+                with self.subTest(channel=module.__name__, field=field):
+                    live = {"agent": "", "model": "gemini-demo", field: "other"}
+                    with patch.object(self.runtime, "native", return_value={"sessionId": "", "current": live}):
+                        self.assertEqual(await self.send(app, "blocked"), bots.PAUSED)
+                    self.assertTrue(self.disk(app)["model_paused"])
+                    self.assertNotIn("model_retry", self.disk(app))
+                    app = self.app(module, app.config)
+                    self.assertEqual(await self.send(app, "after-restart"), bots.PAUSED)
+                    self.no_dispatch()
+                    await self.send(app, "/m default")
+                    self.assertFalse(self.disk(app).get("model_paused"))
+
+    async def test_missing_roster_plus_foreign_show_is_not_a_temporary_absence(self):
+        r = self.runtime
+        original = r.cli
+
+        async def foreign(*args, **kwargs):
+            result = await original(*args, **kwargs)
+            if args[:2] == ("agent", "show"):
+                result["result"].pop("kind")
+                result["result"].update(worktreeId="", botId=r.rows[0]["id"])
+            return result
+
+        for app, module in self.channels():
+            await self.seed(app)
+            sid = self.disk(app)["sessions"]["default"]
+            with patch.dict(r.owners, {sid: r.trees[0]["path"]}), patch.object(r, "cli", foreign):
+                self.assertEqual(await self.send(app, "rejected"), bots.PAUSED)
+            self.assertFalse(r.rpc)
+            self.assertEqual(await self.send(self.app(module, app.config), "after"), bots.PAUSED)
+            self.no_dispatch()
+
+    async def test_catalog_conflicts_before_filtering_and_legacy_route_after_restart(self):
+        r = self.runtime
+        for app, module in self.channels():
+            await self.seed(app)
+            for change in ({"botId": r.rows[0]["id"]}, {"worktreeId": "folder:changed"}):
+                binding = app.store.peer(PEER)["model_bindings"]["default"]
+                for field in ("native_sid", "worktree", "bot_id"):
+                    binding.pop(field)
+                app.store.save()
+                app = self.app(module, app.config)
+                with patch.dict(r.trees[1], change):
+                    self.assertEqual((await app._dispatch_ipc("status", {}))["error"], bots.PAUSED)
+                app = self.app(module, app.config)
+                self.assertEqual(await self.send(app, "restored"), bots.PAUSED)
+                self.no_dispatch()
+                await self.send(app, "/m default")
+
+    async def test_original_config_binds_worktree_even_without_saved_bot_id(self):
+        r = self.runtime
+        for app, module in self.channels():
+            await self.send(app, "seed")
+            app.store.peer(PEER).pop("model_bindings")
+            app.store.save()
+            cfg = app.config.copy()
+            cfg.pop("bot_id", None)
+            app = self.app(module, cfg)
+            self.reset_trace()
+            with patch.dict(r.trees[0], {"worktreeId": "folder:moved"}):
+                self.assertEqual(await self.send(app, "/status"), bots.PAUSED)
+            self.assertEqual(await self.send(self.app(module, cfg), "restored"), bots.PAUSED)
+            self.no_dispatch()
+
+    async def test_mixed_debounce_batch_keeps_only_fresh_text_and_attachments(self):
+        for app, module in self.channels():
+            pane = await self.seed(app)
+            async with app._peer_lock(PEER):
+                await self.send(app, "stale-body", files=("stale.jpg",), wait=False)
+                await self.outage(app)
+                await self.send(app, "fresh-body", files=("fresh.jpg",), wait=False)
+            await self.drain(app)
+            self.assertEqual([row[1] for row in self.runtime.sent()], [pane])
+            prompt = self.runtime.sent()[0][2]
+            self.assertNotIn("stale", prompt)
+            self.assertIn("fresh.jpg", prompt)
+            self.assertEqual(prompt.count("fresh-body"), 1)
+
+    async def test_failure_during_last_await_invalidates_already_composed_prompt(self):
+        for app, module in self.channels():
+            pane = await self.seed(app)
+            original = app.bots.check_active
+
+            async def delayed(*args, **kwargs):
+                actual = await original(*args, **kwargs)
+                if kwargs.get("pane"):
+                    await self.outage(app)
+                return actual
+
+            with patch.object(app.bots, "check_active", delayed):
+                await self.send(app, "stale-body", files=("stale.jpg",))
+            self.no_dispatch()
+            self.assertFalse(self.disk(app).get("pending_operations"))
+            self.assertEqual(await self.send(app, "fresh"), "answer")
+            self.assertEqual([row[1] for row in self.runtime.sent()], [pane])
+            self.assertNotIn("stale", self.runtime.sent()[0][2])
+
+    async def test_receipt_waits_for_matching_model_after_outage_and_restart(self):
+        r = self.runtime
+        for app, module in self.channels():
+            pane = await self.seed(app)
+            item = await self.park(app, module)
+            self.reset_trace()
+            with patch.object(r, "native", side_effect=TimeoutError):
+                self.assertFalse((await app._dispatch_ipc("status", {}))["ok"])
+            self.reset_trace()
+            self.assertEqual(await self.send(app, "/b Alpha"), bots.RETRY)
+            self.assertFalse(r.rpc)
+            app = self.app(module, app.config)
+            self.launched[pane] = "gemini", "different"
+            self.assertEqual(await self.send(app, "/b Alpha"), bots.PAUSED)
+            self.assertEqual([op for _, op, _ in r.rpc], ["agentSession.options"])
+            self.assertTrue(self.disk(app)["model_paused"])
+            self.launched[pane] = "gemini", "gemini-demo"
+            self.reset_trace()
+            app = self.app(module, app.config)
+            self.assertEqual(await self.send(app, "/b Alpha"), bots.PAUSED)
+            self.assertFalse(r.rpc)
+            self.assertIn(item["operation"], str(self.disk(app)["pending_operations"]))
+            self.no_dispatch()
+            await self.send(app, "/m default")
+            self.reset_trace()
+            self.assertIn("/new", await self.send(app, "/b Alpha"))
+            self.assertEqual([op for _, op, _ in r.rpc], ["agentSession.options", "agentSession.history"])
+            self.assertTrue(all(data["sessionId"] == pane for _, _, data in r.rpc))
+            self.assertIn(item["operation"], str(self.disk(app)["pending_operations"]))
+            self.no_dispatch()
+            r.page(pane)["queuedMessages"].clear()
+            r.push(pane, item["prompt"])
+            self.assertEqual(await self.send(app, "/b Alpha done"), "answer")
+            self.assertEqual(len(r.sent()), 1)
+
+    async def test_inactive_receipt_does_not_borrow_current_model_verification(self):
+        r = self.runtime
+        for app, module in self.channels():
+            pane = await self.seed(app)
+            item = await self.park(app, module)
+            app = self.app(module, app.config)
+            await self.send(app, "/m " + reuse.KEY)
+            self.assertEqual(self.disk(app)["active_model"], reuse.KEY)
+            self.launched[pane] = "gemini", "different"
+            self.reset_trace()
+            await self.send(app, "/b Alpha blocked")
+            self.assertEqual([(op, p["sessionId"]) for _, op, p in r.rpc], [("agentSession.options", pane)])
+            self.assertIn(item["operation"], str(self.disk(app)["pending_operations"]))
+            self.assertFalse(self.disk(app).get("model_paused"))
+            self.no_dispatch()
+
+    async def test_pending_after_restart_verifies_options_before_history_even_without_retry(self):
+        r = self.runtime
+        for app, module in self.channels():
+            pane = await self.seed(app)
+            saved = await self.park(app, module)
+            app = self.app(module, app.config)
+            self.reset_trace()
+            if module is reuse.wx:
+                async with app.bots.scope(PEER):
+                    await app._seed_sessions(PEER)
+                self.assertFalse(r.rpc)
+            self.launched[pane] = "gemini", "different"
+            self.assertEqual(await self.send(app, "/b Alpha"), bots.PAUSED)
+            self.assertEqual([op for _, op, _ in r.rpc], ["agentSession.options"])
+            self.assertIn(saved["operation"], str(self.disk(app)["pending_operations"]))
+            self.no_dispatch()
+
+    async def test_live_receipt_survives_failure_while_reading_its_completion(self):
+        r = self.runtime
+        for app, module in self.channels():
+            pane = await self.seed(app)
+            saved = await self.park(app, module)
+            r.page(pane)["queuedMessages"].clear()
+            r.push(pane, saved["prompt"])
+            self.reset_trace()
+            history = app._context_journal_page
+
+            async def during_read(*args, **kwargs):
+                page = await history(*args, **kwargs)
+                if kwargs.get("limit") == 60:
+                    app.bots.pause(PEER)
+                return page
+
+            with patch.object(app, "_context_journal_page", during_read):
+                await self.send(app, "/b Alpha")
+            self.assertEqual([op for _, op, _ in r.rpc], ["agentSession.options", "agentSession.history"])
+            self.assertTrue(app._pending_orca)
+            self.assertIn(saved["operation"], str(self.disk(app)["pending_operations"]))
+            self.assertTrue(self.disk(app)["model_paused"])
+            self.no_dispatch()
 
     async def test_watcher_timeout_cooldown_and_no_replay(self):
         for app, module in self.channels():

@@ -17,7 +17,7 @@ from pathlib import Path
 from .config import ModelSpec, id_token, model_id, model_map, resolve
 from .delivery import deliver_menu
 from .discovery import local_host
-from .mobile import MENU_TTL, IdentityMismatch, ModelMenu, expect_identity, verify_model
+from .mobile import MENU_TTL, IdentityCheck, IdentityMismatch, ModelMenu, verify_model
 from .orca import ORCA_MISSING_AGENT_CODES, _orca_error_code
 
 UNAVAILABLE = "无法确认本机 Bot，请发 /bot 刷新后重试。"
@@ -152,20 +152,62 @@ class Catalog:
     names: frozenset[str]
     ambiguous: frozenset[str]
 
+    @staticmethod
+    def check_home(expected, rows, trees):
+        """Check positive local ownership evidence before filtering choices.
+
+        An unavailable, renamed or absent Bot is not by itself a transfer.
+        An explicit owner or an unambiguous name-to-ID mapping can prove one.
+        """
+        identity, worktree, name = expected
+        by_name = {}
+        for row in rows:
+            if isinstance(row, dict) and local_host(row) and isinstance(row.get("name"), str):
+                by_name.setdefault(row["name"], []).append(row.get("id"))
+
+        def unique(label):
+            ids = by_name.get(label, []) if isinstance(label, str) else []
+            return ids[0] if len(ids) == 1 else None
+
+        identity = identity or unique(name)
+        for tree in trees:
+            if not isinstance(tree, dict) or not local_host(tree):
+                continue
+            wid, label = tree.get("worktreeId"), tree.get("bot")
+            if not isinstance(wid, str) or not re.fullmatch(r"[\w][\w:.-]*", wid):
+                continue
+            if (wid == worktree and not identity and name and isinstance(label, str)
+                    and label.strip() and label != name):
+                raise IdentityMismatch("bot")
+            for owner in (tree.get("botId"), unique(label)):
+                if not identity or not isinstance(owner, str) or not re.fullmatch(r"[\w][\w.-]{0,199}", owner):
+                    continue
+                if wid == worktree and owner != identity:
+                    raise IdentityMismatch("botId")
+                if owner == identity and wid != worktree and tree.get("botHome") is True and _local(tree):
+                    raise IdentityMismatch("worktreeId")
+
     @classmethod
-    async def read(cls, cli):
+    async def read(cls, cli, *, expected=None):
         async def fetch(*args):
             resp = await cli(*args, "--environment", "local", timeout=8)
             data = resp["result"]
-            if resp.get("ok") is not True or data.get("truncated"):
+            if resp.get("ok") is not True:
                 raise ValueError(UNAVAILABLE)
             return data
 
         listing, workspaces = await asyncio.gather(
-            fetch("bot", "list"), fetch("worktree", "ps", "--limit", "500")
+            fetch("bot", "list"), fetch("worktree", "ps", "--limit", "500"), return_exceptions=True
         )
-        rows, trees = listing["bots"], workspaces["worktrees"]
-        if not isinstance(rows, list) or not isinstance(trees, list):
+        rows = listing.get("bots") if isinstance(listing, dict) else None
+        trees = workspaces.get("worktrees") if isinstance(workspaces, dict) else None
+        if expected and isinstance(trees, list):
+            cls.check_home(expected, rows if isinstance(rows, list) else [], trees)
+        for result in (listing, workspaces):
+            if isinstance(result, BaseException):
+                raise result
+        if (not isinstance(rows, list) or not isinstance(trees, list)
+                or listing.get("truncated") or workspaces.get("truncated")):
             raise TypeError(UNAVAILABLE)
         rows = [r for r in rows if local_host(r)]
         trees = [t for t in trees if local_host(t)]
@@ -298,6 +340,20 @@ class BotSessions:
 
     def original(self, peer):
         return peer not in self.routes or self.routes[peer]["active"] == self.routes[peer]["original"]
+
+    def expected_home(self, peer):
+        route = self.routes.get(peer)
+        if not self.original(peer):
+            identity = route["active"]
+            return identity, route["others"][identity]["worktree"], None
+        identity = route["original"] if route else self.config.get("bot_id")
+        if not identity:
+            state = self.peer(peer)
+            key = self.get_active_spec(peer).key
+            identity = state.get("model_bindings", {}).get(key, {}).get("bot_id") or (
+                state.get("model_retry") or {}
+            ).get("bot_id")
+        return identity, self.config["worktree_id"], self.config["bot_name"]
 
     def active(self, peer, catalog):
         route = self.routes.get(peer)
@@ -522,63 +578,94 @@ async def owns(cli, sid, *, check_missing=False):
     return await owned_chat(cli, sid, check_missing=check_missing) is not None
 
 
-async def owned_chat(cli, sid, *, check_missing=False, agent=None):
-    """Return the exact show response verified against the local Bot's roster."""
+async def owned_chat(cli, sid, *, check_missing=False, agent=None, expected_pane=None):
+    """Only the Bot roster can authorize use. A global show can still disprove it."""
     bot = current.get()
     result = await cli("bot", "chats", "--bot", bot.id, "--all", "--environment", "local")
     data = result["result"]
-    if result.get("ok") is not True or data.get("truncated") or not isinstance(data.get("chats"), list):
+    if result.get("ok") is not True:
         raise ValueError(UNAVAILABLE)
-    verify_places(data)
-    rows = [row for row in data["chats"] if row.get("id") == sid]
-    if not rows and check_missing:
-        # A confirmed deletion permits a fresh chat. A live global session
-        # outside the Bot's chat list must never be reused or overwritten.
-        show = await cli("agent", "show", f"orca_session_id:{sid}", allow_error_json=True)
-        if _orca_error_code(show) in ORCA_MISSING_AGENT_CODES:
-            return None
-    if len(rows) != 1:
-        raise RouteError(UNAVAILABLE)
-    verify_places(rows[0])
-    if rows[0].get("closed") is True:
+    check = IdentityCheck()
+    _check_places(check, data)
+    chats = data.get("chats")
+    if not isinstance(chats, list):
+        raise ValueError(UNAVAILABLE)
+    rows = [row for row in chats if isinstance(row, dict) and row.get("id") == sid]
+    for row in rows:
+        _check_places(check, row, sid=sid, agent=agent)
+    if data.get("truncated") or len(rows) > 1 or not all(isinstance(row, dict) for row in chats):
+        raise ValueError(UNAVAILABLE)
+    if rows and rows[0].get("closed") is True:
+        check.finish()
         return None
+    if not rows and not (check_missing or agent):
+        raise RouteError(UNAVAILABLE)
+
+    show = await cli("agent", "show", f"orca_session_id:{sid}", allow_error_json=not rows)
+    if not rows and check_missing and _orca_error_code(show) in ORCA_MISSING_AGENT_CODES:
+        check.finish()
+        return None
+    if show.get("ok") is not True:
+        raise ValueError(UNAVAILABLE)
+    target = show.get("result") or {}
+    check.expect(target, "kind", "chat")
+    _check_places(check, target, sid=sid, agent=agent)
+    places = target.get("places")
+    if expected_pane and isinstance(places, list) and len(places) == 1:
+        pane = pane_id(places[0])
+        if pane and pane != expected_pane:
+            raise IdentityMismatch("native_sid")
+    check.finish()
+    if not rows or "kind" not in target or "orcaSessionId" not in target:
+        raise ValueError(UNAVAILABLE)
     if rows[0].get("closed", False) is not False:
         raise ValueError(UNAVAILABLE)
-    if agent:
-        expect_identity(rows[0], "agent", agent)
-    show = await cli("agent", "show", f"orca_session_id:{sid}")
-    target = show.get("result") or {}
-    if show.get("ok") is not True or "kind" not in target or "orcaSessionId" not in target:
-        raise ValueError(UNAVAILABLE)
-    expect_identity(target, "kind", "chat")
-    expect_identity(target, "orcaSessionId", sid)
-    verify_places(target)
     if target.get("closed") is True:
         return None
     if target.get("closed", False) is not False:
         raise ValueError(UNAVAILABLE)
-    if agent:
-        for row in [target, *(target.get("places") or [])]:
-            expect_identity(row, "agent", agent)
     return target
 
 
-def verify_places(target):
+def pane_id(place):
+    key = place.get("paneKey") if isinstance(place, dict) else None
+    match = re.fullmatch(r"structured-agent-session-(.+):[0-9a-f-]{36}", key) if isinstance(key, str) else None
+    return match[1] if match else None
+
+
+def _check_places(check, target, *, sid=None, agent=None):
     bot = current.get()
     if not bot:
         return
-    for row in [target, *(target.get("places") or [])]:
+    places = target.get("places") or []
+    if not isinstance(places, list):
+        check.incomplete = True
+        places = []
+    for row in [target, *places]:
+        if not isinstance(row, dict):
+            check.incomplete = True
+            continue
         owner = row.get("bot")
         if isinstance(owner, dict):
-            expect_identity(owner, "id", bot.id)
-            expect_identity(owner, "name", bot.name)
+            check.expect(owner, "id", bot.id)
+            check.expect(owner, "name", bot.name)
         elif owner is not None:
-            expect_identity(row, "bot", bot.name)
-        expect_identity(row, "worktreeId", bot.worktree)
-        expect_identity(row, "botId", bot.id)
-        expect_identity(row, "hostId", "local")
+            check.expect(row, "bot", bot.name)
+        check.expect(row, "worktreeId", bot.worktree)
+        check.expect(row, "botId", bot.id)
+        check.expect(row, "hostId", "local")
+        if sid:
+            check.expect(row, "orcaSessionId", sid)
+        if agent:
+            check.expect(row, "agent", agent)
         if row.get("server") is not None:
             raise IdentityMismatch("server")
+
+
+def verify_places(target):
+    check = IdentityCheck()
+    _check_places(check, target)
+    check.finish()
 
 
 def read_entries(response, sid):
@@ -785,7 +872,7 @@ class BotMenu:
             state.pop("model_retry", None)
             self.store.save()
 
-    async def inspect_model(self, state, spec, sid, choice=None, *, allow_closed=False):
+    async def inspect_model(self, state, spec, sid, choice=None, *, allow_closed=False, expected_pane=None):
         """No writes or success notices until this exact pane is verified."""
         bot = current.get()
         if bot is None:
@@ -793,7 +880,27 @@ class BotMenu:
         pane = None
         stage = "ownership"
         try:
-            target = await owned_chat(self.cli, sid, check_missing=allow_closed, agent=spec.agent)
+            saved = state.get("model_bindings", {}).get(spec.key)
+            if saved and saved["sid"] != sid:
+                if state["sessions"].get(spec.key) == sid:
+                    raise IdentityMismatch("session")
+                saved = None
+            retry = state.get("model_retry")
+            if retry and retry["sid"] != sid:
+                retry = None
+            checks = IdentityCheck()
+            for evidence in (saved, retry):
+                if evidence:
+                    checks.expect(evidence, "bot_id", bot.id)
+                    checks.expect(evidence, "worktree", bot.worktree)
+                    if expected_pane:
+                        checks.expect(evidence, "native_sid", expected_pane)
+                    else:
+                        expected_pane = evidence.get("native_sid")
+            target = await owned_chat(
+                self.cli, sid, check_missing=allow_closed, agent=spec.agent, expected_pane=expected_pane
+            )
+            checks.finish()
             if target is None:
                 if allow_closed:
                     return None, None
@@ -802,20 +909,10 @@ class BotMenu:
             if not isinstance(target.get("places"), list) or len(target["places"]) != 1:
                 raise ValueError("Incomplete pane")
             pane = self.bridge._native_session_id(sid, target)
-            saved = state.get("model_bindings", {}).get(spec.key)
-            if saved and saved["sid"] != sid:
-                if state["sessions"].get(spec.key) == sid:
-                    raise IdentityMismatch("session")
-                saved = None
-            if saved:
-                expect_identity(saved, "bot_id", bot.id)
-                expect_identity(saved, "worktree", bot.worktree)
-                expect_identity(saved, "native_sid", pane)
-            retry = state.get("model_retry")
-            if retry and retry["sid"] == sid:
-                expect_identity(retry, "bot_id", bot.id)
-                expect_identity(retry, "worktree", bot.worktree)
-                expect_identity(retry, "native_sid", pane)
+            for evidence in (saved, retry):
+                if evidence:
+                    checks.expect(evidence, "native_sid", pane)
+            checks.finish()
             stage = "options"
             binding = await verify_model(
                 self.cli, self.native, bot.worktree, sid, pane, spec, saved, choice, bot_id=bot.id
@@ -848,7 +945,7 @@ class BotMenu:
                 if retry and (retry["key"], retry["sid"]) != (spec.key, sid):
                     raise ModelConflict(PAUSED)
                 actual, binding = await self.inspect_model(
-                    state, spec, sid, choice, allow_closed=allow_closed and not retry
+                    state, spec, sid, choice, allow_closed=allow_closed and not retry, expected_pane=pane
                 )
                 guard()
                 if not actual and allow_closed:
@@ -968,6 +1065,19 @@ class BotMenu:
             return False
         return native
 
+    async def _catalog(self, peer):
+        """A directory conflict is evidence even when discovered by a menu or receipt."""
+        state = self.store.peer(peer) if peer in self.store.data["peers"] else None
+        if not state or not state["sessions"] or state.get("model_paused"):
+            return await Catalog.read(self.cli)
+        revision = self.revision[peer]
+        try:
+            return await Catalog.read(self.cli, expected=self.store.expected_home(peer))
+        except IdentityMismatch:
+            self._guard(peer, state, revision)
+            self.pause(peer, "catalog")
+            raise ModelConflict(PAUSED) from None
+
     @contextlib.asynccontextmanager
     async def scope(self, peer, *, verify_chat=False, manual=False, watcher=False, forward=False):
         if peer in self.changing:
@@ -987,7 +1097,7 @@ class BotMenu:
             revision = self.revision[peer]
             state = self.store.peer(peer) if checking and peer in self.store.data["peers"] else None
             try:
-                catalog = await Catalog.read(self.cli)
+                catalog = await self._catalog(peer)
                 bot = self.store.active(peer, catalog)
                 if bot is None:
                     if state:
@@ -1185,15 +1295,24 @@ class BotMenu:
         ):
             raise RouteError("消息尚未发出，请等回复后再切换模型。")
 
+    def current_event(self, peer, event):
+        return not event.arrival or event.arrival.generation >= self.rejected_before[peer]
+
+    def guard_batch(self, peer, batch):
+        # Once composed, a prompt cannot be edited to remove stale events.
+        # Check again after the last await, before journaling the send.
+        if not batch or not all(self.current_event(peer, event) for event in batch):
+            raise RouteError("会话核验期间的消息未发送，请确认当前会话后重发。")
+
     async def session_for(self, peer, batch):
         # Validate all prompts, including ordinary follow-ups and legacy state.
         state = self.store.peer(peer)
         if reason := self.blocked(peer):
             raise RouteError(reason)
-        if any(
-            event.arrival and event.arrival.generation < self.rejected_before[peer] for event in batch
-        ):
-            raise RouteError("会话核验期间的消息未发送，请确认当前会话后重发。")
+        # The debounce queue and a superseded turn may contain both sides of
+        # an outage. Filter before using any text, attachment or selection pin.
+        batch[:] = [event for event in batch if self.current_event(peer, event)]
+        self.guard_batch(peer, batch)
         spec = self.store.get_active_spec(peer)
         sid = state["sessions"].get(spec.key)
         pins = [event.pinned for event in batch if getattr(event, "pinned", None)]
@@ -1212,27 +1331,48 @@ class BotMenu:
         native = await self.check_active(peer, spec, sid)
         return sid, spec, native
 
-    async def check_turn(self, turn, *, interrupt=True):
-        """A delayed interrupt must still refer to the same Bot and pane."""
+    async def check_turn(self, turn):
+        """Observation and interruption both require the original model and pane."""
         if not turn.bot:
             return
-        if current.get() != turn.bot or turn.bot not in (await Catalog.read(self.cli)).choices:
+        peer = turn.peer_id
+        if reason := self.blocked(peer):
+            raise RouteError(reason)
+        state, revision = self.store.peer(peer), self.revision[peer]
+        catalog = await self._catalog(peer)
+        self._guard(peer, state, revision)
+        if current.get() != turn.bot or self.store.active(peer, catalog) != turn.bot:
             raise RouteError(UNAVAILABLE)
-        if interrupt:
-            if await self.verified_source(turn.peer_id, turn.store_sid) != turn.native_sid:
-                raise RouteError(UNAVAILABLE)
-        elif (
-            not await owns(self.cli, turn.store_sid)
-            or await self.bridge._resolve_native_session(turn.store_sid) != turn.native_sid
-        ):
+        if list(state["sessions"].values()).count(turn.store_sid) != 1:
             raise RouteError(UNAVAILABLE)
+        spec = self.store.get_active_spec(peer)
+        if state["sessions"].get(spec.key) == turn.store_sid:
+            await self.check_active(peer, spec, turn.store_sid, pane=turn.native_sid)
+            return
+        # A pending operation can belong to an inactive preset. Never use
+        # proof about the current model to read or cancel the other one.
+        if state.get("model_retry"):
+            active = state["sessions"].get(spec.key)
+            if not active:
+                raise RouteError(PAUSED)
+            await self.check_active(peer, spec, active)
+            revision = self.revision[peer]
+        if await self.verified_source(peer, turn.store_sid) != turn.native_sid:
+            raise RouteError(UNAVAILABLE)
+        self._guard(peer, state, revision)
 
     async def settled(self, turn):
-        await self.check_turn(turn, interrupt=False)
+        if not turn.bot:
+            return False
+        await self.check_turn(turn)
+        peer = turn.peer_id
+        state, revision = self.store.peer(peer), self.revision[peer]
         page = await self.bridge._context_journal_page(turn.native_sid, limit=60)
+        self._guard(peer, state, revision)
         if any(row.get("messageId") == turn.operation_id for row in page.get("queuedMessages") or []):
             return False
         record = await self.bridge._pending_record(turn, page)
+        self._guard(peer, state, revision)
         return record.get("state") in {"completed", "interrupted"}
 
     async def recovered(self, peer, bot, sid=None):
@@ -1292,6 +1432,8 @@ class BotMenu:
             return ""
         state = self.store.peer(peer)
         active = self.store.active(peer, catalog)
+        if state.get("pending_operations") and (reason := self.blocked(peer)):
+            return reason
         for key, turn in list(app._pending_orca.items()):
             if key[0] != peer or turn.store_sid not in state["sessions"].values():
                 continue
@@ -1323,9 +1465,12 @@ class BotMenu:
             self.listing.add(peer)
             try:
                 try:
-                    catalog = await Catalog.read(self.cli)
+                    catalog = await self._catalog(peer)
                     active = self.store.active(peer, catalog)
                     menu = catalog.render(active)
+                except ModelConflict:
+                    await send(peer, PAUSED)
+                    return
                 except (OSError, RuntimeError, ValueError, KeyError, TypeError, AttributeError):
                     await send(peer, UNAVAILABLE)
                     return
@@ -1372,7 +1517,10 @@ class BotMenu:
             # The watcher also holds this lock through the last outbound segment.
             async with app._peer_lock(peer):
                 try:
-                    catalog = await Catalog.read(self.cli)
+                    catalog = await self._catalog(peer)
+                except ModelConflict:
+                    await send(peer, PAUSED)
+                    return
                 except (OSError, RuntimeError, ValueError, KeyError, TypeError, AttributeError):
                     await send(peer, UNAVAILABLE)
                     return
@@ -1383,6 +1531,10 @@ class BotMenu:
                     return
                 try:
                     refusal = await self.leave_refusal(peer, catalog)
+                except ModelUnavailable as error:
+                    refusal = RESTORE if error.stage == "ownership" else RETRY
+                except ModelConflict as error:
+                    refusal = str(error)
                 except (OSError, RuntimeError, ValueError, KeyError, TypeError, AttributeError):
                     refusal = RESTORE
                 if refusal:
@@ -1406,7 +1558,7 @@ class BotMenu:
                             state["pending_handoff_from"] = None
                     # Launch and rename can be slow. Revalidate the exact same
                     # Bot before committing, even for a switch without text.
-                    if target not in (await Catalog.read(self.cli)).choices:
+                    if target not in (await self._catalog(peer)).choices:
                         raise RouteError(UNAVAILABLE)
                     with use(target):
                         _, binding = await self.inspect_model(state, spec, sid)

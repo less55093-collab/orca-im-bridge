@@ -376,11 +376,10 @@ class OrcaQQBridge:
         bots.verify_places(target)
         if not places:
             return sid
-        pane_key = str(places[0].get("paneKey") or "")
-        match = re.fullmatch(r"structured-agent-session-(.+):[0-9a-f-]{36}", pane_key)
-        if not match:
+        pane = bots.pane_id(places[0])
+        if not pane:
             raise RuntimeError("无法确认当前 Orca 会话地址，请在 Orca 打开该会话后重试。")
-        return match[1]
+        return pane
 
     async def _resolve_native_session(self, sid: str) -> str:
         show = await run_orca_json("agent", "show", f"orca_session_id:{sid}")
@@ -1085,12 +1084,14 @@ class OrcaQQBridge:
         self._busy_peers.add(peer_id)
         try:
             session_id, spec, native = await self.bots.session_for(peer_id, batch)
+            self.bots.guard_batch(peer_id, batch)
             self._active_turns[session_id] += 1
             turn.peer_id = peer_id
             turn.store_sid = session_id
             turn.native_sid = native
             key = bots.lane(peer_id, turn.native_sid, turn.bot)
             await self._settle_previous_turn(key)
+            self.bots.guard_batch(peer_id, batch)
 
             peer = self.store.peer(peer_id)
             if peer["assistant_delivery_initialized"].get(session_id) != turn.native_sid:
@@ -1111,6 +1112,7 @@ class OrcaQQBridge:
                 and await self.bots.verified_source(peer_id, prev_sid)
             ):
                 await self.bots.check_active(peer_id, spec, session_id, pane=native)
+                self.bots.guard_batch(peer_id, batch)
                 handoff_context = await self._build_recent_context_snippet(prev_sid)
 
             text = self._compose_orca_envelope(
@@ -1121,6 +1123,7 @@ class OrcaQQBridge:
             )
             page = await self._context_journal_page(turn.native_sid, limit=1)
             await self.bots.check_active(peer_id, spec, session_id, pane=native)
+            self.bots.guard_batch(peer_id, batch)
             if turn.superseded or self._stopping:
                 return
             params = _native_mutation(
