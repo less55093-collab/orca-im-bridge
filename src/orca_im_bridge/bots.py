@@ -612,6 +612,39 @@ def operation(bridge, turn, *, live=True):
     return bridge.bots.observing(turn.peer_id, turn.store_sid, turn.native_sid, turn=turn, live=live)
 
 
+def _submission_settled(turn, page, record):
+    """Read-only reconciliation after verifying the route, operation and queue."""
+    operation_id = turn.operation_id
+    submissions = page.get("submissions", [])
+    if not operation_id or not isinstance(submissions, list):
+        return False
+    matching = []
+    for row in submissions:
+        if not isinstance(row, dict) or row.get("keptAsQueuedMessageId") == operation_id:
+            return False
+        ids = (row.get("clientMessageId"), row.get("queuedMessageId"))
+        if operation_id not in ids:
+            continue
+        if (
+            any(value not in (None, "", operation_id) for value in ids)
+            or row.get("keptAsQueuedMessageId") not in (None, "")
+            or row.get("sessionId", turn.native_sid) != turn.native_sid
+            or row.get("clientOperationId", operation_id) != operation_id
+        ):
+            return False
+        matching.append(row)
+
+    # A rejected submission need never produce a turn. An observed turn,
+    # a returned draft or a second, incompatible receipt defeats that proof.
+    if any(row.get("dispatchState") == "rejected" for row in matching):
+        return (
+            not record and not turn.turn_item_id and not turn.opener_item_id
+            and isinstance(page.get("items"), list)
+            and all(row.get("dispatchState") == "rejected" and not row.get("turnId") for row in matching)
+        )
+    return record.get("state") in {"completed", "interrupted"}
+
+
 @contextlib.asynccontextmanager
 async def submitting(bridge, key, turn, params, native, notice, name):
     """Journal first, then bind the child and its waiter to the same proof."""
@@ -637,7 +670,7 @@ async def submitting(bridge, key, turn, params, native, notice, name):
             raise VerificationLost()
 
     async def send():
-        # The same check reaches the adapter's spawn and stdin tasks.
+        # The same check reaches the adapter's spawn and first write.
         with guarded(ready):
             turn.dispatch_started = True
             try:
@@ -1619,11 +1652,15 @@ class BotMenu:
         with operation(self.bridge, turn, live=turn.dispatch is not None):
             page = await self.bridge._context_journal_page(turn.native_sid, limit=60)
             require_current()
-            if any(row.get("messageId") == turn.operation_id for row in page.get("queuedMessages") or []):
+            queue = page.get("queuedMessages")
+            if not isinstance(queue, list) or any(
+                not isinstance(row, dict) or not row.get("messageId") or row["messageId"] == turn.operation_id
+                for row in queue
+            ):
                 return False
             record = await self.bridge._pending_record(turn, page)
             require_current()
-            return record.get("state") in {"completed", "interrupted"}
+            return _submission_settled(turn, page, record)
 
     async def recovered(self, peer, bot, sid=None):
         """Reconcile interrupted processes by observation only, never Stop or replay."""

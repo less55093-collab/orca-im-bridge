@@ -13,6 +13,7 @@ import uuid
 from pathlib import Path
 from typing import Any, Dict, Optional, Tuple
 
+from .config import TIMEOUT_ERRORS, deadline
 from .delivery import require_current
 
 logger = logging.getLogger("orca.im")
@@ -124,37 +125,27 @@ async def run_process(
 
     input_started = False
 
-    async def communicate():
-        nonlocal input_started
-        # Both spawn and wait_for can yield. The native client waits for
-        # stdin before making its RPC, so a stale request is still avoidable.
-        try:
+    try:
+        # On Python 3.10 wait_for(coro, ...) schedules a separate task
+        # which can still write after this task has accepted cancellation.
+        async with deadline(timeout):
             if input_bytes is not None:
+                # Observe pending cancellation in the dispatch task itself.
+                # No yield or separate communicate(input) feeder between
+                # checking the original route and the first possible write.
+                await asyncio.sleep(0)
                 check_native_start(label)
-        except Exception:
-            await _kill_orca_process(proc)
-            raise
-        if input_bytes is not None:
-            # communicate(input) schedules a separate stdin feeder. Place
-            # the first write in this same event-loop turn as the check.
-            input_started = True
-            try:
+                input_started = True
                 proc.stdin.write(input_bytes)
                 proc.stdin.close()
-            except Exception:
-                await _kill_orca_process(proc)
-                raise
-        return await proc.communicate()
-
-    try:
-        stdout_b, _ = await asyncio.wait_for(communicate(), timeout=timeout)
-    except (asyncio.TimeoutError, asyncio.CancelledError) as exc:
+            stdout_b, _ = await proc.communicate()
+    except (Exception, asyncio.CancelledError) as exc:
         await _kill_orca_process(proc)
         if label == "agentSession.send" and not input_started:
             raise NotSubmitted() from None
-        if isinstance(exc, asyncio.CancelledError):
-            raise
-        raise RuntimeError(f"{label} timed out after {timeout}s") from exc
+        if isinstance(exc, TIMEOUT_ERRORS):
+            raise RuntimeError(f"{label} timed out after {timeout}s") from exc
+        raise
     if proc.returncode != 0:
         if allow_error_json:
             try:
