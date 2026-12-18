@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import logging
 import re
 import time
 import unicodedata
@@ -16,7 +17,7 @@ from pathlib import Path
 from .config import ModelSpec, id_token, model_id, model_map, resolve
 from .delivery import deliver_menu
 from .discovery import local_host
-from .mobile import MENU_TTL, ModelMenu, verify_model
+from .mobile import MENU_TTL, IdentityMismatch, ModelMenu, expect_identity, verify_model
 from .orca import ORCA_MISSING_AGENT_CODES, _orca_error_code
 
 UNAVAILABLE = "无法确认本机 Bot，请发 /bot 刷新后重试。"
@@ -24,15 +25,8 @@ PENDING = "上一轮尚未确认结束。请稍后重试，或用 /new 另开会
 RESTORE = "原 Bot 暂不可用或无法核实归属。请先在 Orca 恢复原 Bot，核对工作区后发 /bot 重试。"
 PAUSED = "模型会话无法核实，已暂停转发，消息未发送。请发 /model 核对后重新选择，或发 /new 序号 新建。"
 MODEL_REFUSED = "目标会话的模型无法核实，已保留原选择，消息未发送。请发 /model 核对后用 /new 序号 新建。"
-CHECK_ERRORS = (
-    OSError,
-    RuntimeError,
-    ValueError,
-    LookupError,
-    TypeError,
-    AttributeError,
-    asyncio.TimeoutError,
-)
+RETRY = "暂时无法核实模型会话，消息未发送。将自动复查，请稍后发 /status 确认后重发，或发 /model 核对。"
+logger = logging.getLogger("orca.im.verification")
 BUSY = "还有消息或指令正在处理，请等回复完成后再切换 Bot。"
 SWITCHING = "正在切换 Bot，这条消息未发送，请确认当前 Bot 后重发。"
 
@@ -42,7 +36,27 @@ class RouteError(RuntimeError):
 
 
 class ModelConflict(RouteError):
-    """A session cannot prove the requested model identity."""
+    """A confirmed mismatch, or an existing hard stop."""
+
+    def __init__(self, message, stage="identity"):
+        super().__init__(message)
+        self.stage = stage
+
+
+class ModelUnavailable(RouteError):
+    """Only fixed categories, never payloads or remote exception strings."""
+
+    def __init__(self, stage, error=None, pane=None):
+        super().__init__(RETRY)
+        self.stage, self.pane = stage, pane
+        if isinstance(error, (TimeoutError, asyncio.TimeoutError)) or isinstance(
+            getattr(error, "__cause__", None), (TimeoutError, asyncio.TimeoutError)
+        ):
+            self.reason = "timeout"
+        elif isinstance(error, (ValueError, LookupError, TypeError, AttributeError)):
+            self.reason = "incomplete"
+        else:
+            self.reason = "unavailable"
 
 
 @dataclass(frozen=True)
@@ -513,7 +527,7 @@ async def owned_chat(cli, sid, *, check_missing=False, agent=None):
     bot = current.get()
     result = await cli("bot", "chats", "--bot", bot.id, "--all", "--environment", "local")
     data = result["result"]
-    if result.get("ok") is not True or data.get("truncated") or data.get("botId", bot.id) != bot.id:
+    if result.get("ok") is not True or data.get("truncated") or not isinstance(data.get("chats"), list):
         raise ValueError(UNAVAILABLE)
     verify_places(data)
     rows = [row for row in data["chats"] if row.get("id") == sid]
@@ -523,24 +537,29 @@ async def owned_chat(cli, sid, *, check_missing=False, agent=None):
         show = await cli("agent", "show", f"orca_session_id:{sid}", allow_error_json=True)
         if _orca_error_code(show) in ORCA_MISSING_AGENT_CODES:
             return None
-    if len(rows) != 1 or rows[0].get("botId", bot.id) != bot.id:
+    if len(rows) != 1:
         raise RouteError(UNAVAILABLE)
     verify_places(rows[0])
-    if rows[0].get("closed"):
+    if rows[0].get("closed") is True:
         return None
-    if agent and rows[0].get("agent") and rows[0]["agent"] != agent:
-        raise ModelConflict(MODEL_REFUSED)
+    if rows[0].get("closed", False) is not False:
+        raise ValueError(UNAVAILABLE)
+    if agent:
+        expect_identity(rows[0], "agent", agent)
     show = await cli("agent", "show", f"orca_session_id:{sid}")
     target = show.get("result") or {}
-    if show.get("ok") is not True or target.get("kind") != "chat" or target.get("orcaSessionId") != sid:
-        raise RouteError(UNAVAILABLE)
+    if show.get("ok") is not True or "kind" not in target or "orcaSessionId" not in target:
+        raise ValueError(UNAVAILABLE)
+    expect_identity(target, "kind", "chat")
+    expect_identity(target, "orcaSessionId", sid)
     verify_places(target)
-    if target.get("closed"):
+    if target.get("closed") is True:
         return None
-    if agent and any(
-        row.get("agent") and row["agent"] != agent for row in [target, *(target.get("places") or [])]
-    ):
-        raise ModelConflict(MODEL_REFUSED)
+    if target.get("closed", False) is not False:
+        raise ValueError(UNAVAILABLE)
+    if agent:
+        for row in [target, *(target.get("places") or [])]:
+            expect_identity(row, "agent", agent)
     return target
 
 
@@ -551,17 +570,15 @@ def verify_places(target):
     for row in [target, *(target.get("places") or [])]:
         owner = row.get("bot")
         if isinstance(owner, dict):
-            if owner.get("id", bot.id) != bot.id or owner.get("name", bot.name) != bot.name:
-                raise RouteError(UNAVAILABLE)
-        elif owner is not None and owner != bot.name:
-            raise RouteError(UNAVAILABLE)
-        if (
-            row.get("worktreeId", bot.worktree) != bot.worktree
-            or row.get("botId", bot.id) != bot.id
-            or row.get("hostId", "local") != "local"
-            or row.get("server") is not None
-        ):
-            raise RouteError(UNAVAILABLE)
+            expect_identity(owner, "id", bot.id)
+            expect_identity(owner, "name", bot.name)
+        elif owner is not None:
+            expect_identity(row, "bot", bot.name)
+        expect_identity(row, "worktreeId", bot.worktree)
+        expect_identity(row, "botId", bot.id)
+        expect_identity(row, "hostId", "local")
+        if row.get("server") is not None:
+            raise IdentityMismatch("server")
 
 
 def read_entries(response, sid):
@@ -597,6 +614,7 @@ class Arrival:
     bot_menu: tuple[float, Catalog] | None
     model_menu: tuple | None
     model_incomplete: bool
+    blocked: str
 
 
 class BotMenu:
@@ -605,6 +623,11 @@ class BotMenu:
         self.shown: dict[str, tuple[float, Catalog]] = {}
         self.changing = set()
         self.generation = Counter()
+        self.rejected_before = Counter()
+        self.revision = Counter()
+        self.checks = {}
+        self.retry = {}
+        self.last_log = {}
         self.controls = {}
         self.reselect = set()
         self.commands = Counter()
@@ -687,14 +710,79 @@ class BotMenu:
             raise RouteError("会话尚未就绪，请重新发 /model 刷新序号。")
         return replace(event, text=parts[2].strip(), pinned=(current.get(), spec.key, sid, choice))
 
-    def pause(self, peer):
+    def blocked(self, peer):
+        if peer in self.store.data["peers"] and self.store.peer(peer).get("model_paused"):
+            return PAUSED
+        if peer in self.retry and time.monotonic() < self.retry[peer][1]:
+            return RETRY
+        return ""
+
+    def _diagnose(self, peer, stage, reason, delay=0):
+        now = time.monotonic()
+        key = peer, stage, reason
+        if now >= self.last_log.get(key, 0):
+            self.last_log[key] = now + 60
+            logger.warning("Model verification stage=%s reason=%s retry_s=%d", stage, reason, delay)
+
+    def _changed(self, peer):
+        # Invalidates in-flight observations, including A -> B -> A.
+        self.revision[peer] += 1
+        self.retry.pop(peer, None)
+
+    def cleared(self, peer, spec, sid):
+        # Only a confirmed /clear may rotate the native conversation under
+        # this logical ID. The next full check must bind its successor.
+        state = self.store.peer(peer)
+        saved = state.get("model_bindings", {}).get(spec.key)
+        if saved and saved["sid"] == sid and not (state.get("model_paused") or state.get("model_retry")):
+            saved.pop("native_sid", None)
+            self._changed(peer)
+
+    def _guard(self, peer, state, revision):
+        if self.revision[peer] != revision or self.store.peer(peer) is not state:
+            raise RouteError(SWITCHING)
+
+    def _isolate(self, peer, state):
+        self.generation[peer] += 1
+        self.rejected_before[peer] = self.generation[peer]
+        state["pending_handoff_from"] = None
+        if hasattr(self.bridge, "wx"):
+            state["scoped_quotes"] = True
+            self.bridge.wx.isolate_quotes()
+
+    def defer(self, peer, spec, sid, error):
+        state = self.store.peer(peer)
+        if state.get("model_paused") or not sid:
+            return
+        previous, _ = self.retry.get(peer, (1, 0))
+        delay = min(previous * 2, 60)
+        self.retry[peer] = delay, time.monotonic() + delay
+        self._diagnose(peer, error.stage, error.reason, delay)
+        self._isolate(peer, state)
+        self.revision[peer] += 1
+        # Persist the recovery boundary, never a wall-clock deadline or a
+        # message. After restart the first probe may run immediately.
+        retry = state.get("model_retry")
+        if not retry:
+            retry = state["model_retry"] = {"key": spec.key, "sid": sid}
+            if bot := current.get():
+                retry.update(bot_id=bot.id, worktree=bot.worktree)
+            if error.pane:
+                retry["native_sid"] = error.pane
+            self.store.save()
+        elif error.pane and not retry.get("native_sid"):
+            retry["native_sid"] = error.pane
+            self.store.save()
+
+    def pause(self, peer, stage="identity"):
         state = self.store.peer(peer)
         self.invalidate_models(peer)
         if not state.get("model_paused"):
-            self.generation[peer] += 1
+            self._diagnose(peer, stage, "conflict")
+            self._changed(peer)
+            self._isolate(peer, state)
             state["model_paused"] = True
-            state["pending_handoff_from"] = None
-            self.bridge._reset_bot_cache(peer)
+            state.pop("model_retry", None)
             self.store.save()
 
     async def inspect_model(self, state, spec, sid, choice=None, *, allow_closed=False):
@@ -702,48 +790,94 @@ class BotMenu:
         bot = current.get()
         if bot is None:
             return None, None
+        pane = None
+        stage = "ownership"
         try:
             target = await owned_chat(self.cli, sid, check_missing=allow_closed, agent=spec.agent)
             if target is None:
                 if allow_closed:
                     return None, None
                 raise ModelConflict(MODEL_REFUSED)
+            stage = "pane"
+            if not isinstance(target.get("places"), list) or len(target["places"]) != 1:
+                raise ValueError("Incomplete pane")
             pane = self.bridge._native_session_id(sid, target)
             saved = state.get("model_bindings", {}).get(spec.key)
             if saved and saved["sid"] != sid:
+                if state["sessions"].get(spec.key) == sid:
+                    raise IdentityMismatch("session")
                 saved = None
-            binding = await verify_model(self.cli, self.native, bot.worktree, sid, pane, spec, saved, choice)
+            if saved:
+                expect_identity(saved, "bot_id", bot.id)
+                expect_identity(saved, "worktree", bot.worktree)
+                expect_identity(saved, "native_sid", pane)
+            retry = state.get("model_retry")
+            if retry and retry["sid"] == sid:
+                expect_identity(retry, "bot_id", bot.id)
+                expect_identity(retry, "worktree", bot.worktree)
+                expect_identity(retry, "native_sid", pane)
+            stage = "options"
+            binding = await verify_model(
+                self.cli, self.native, bot.worktree, sid, pane, spec, saved, choice, bot_id=bot.id
+            )
+            binding.update(bot_id=bot.id, worktree=bot.worktree, native_sid=pane)
             return pane, binding
-        except CHECK_ERRORS:
-            raise ModelConflict(MODEL_REFUSED) from None
+        except (IdentityMismatch, ModelConflict):
+            raise ModelConflict(MODEL_REFUSED, stage) from None
+        except Exception as exc:
+            raise ModelUnavailable(stage, exc, pane) from None
 
     async def check_active(self, peer, spec, sid, *, pane=None, choice=None, allow_closed=False):
         """Also gates old on-disk selections without a saved model binding."""
         if not current.get():
             return pane or await self.bridge._resolve_native_session(sid)
         state = self.store.peer(peer)
-        if state.get("model_paused"):
-            raise ModelConflict(PAUSED)
-        try:
-            actual, binding = await self.inspect_model(state, spec, sid, choice, allow_closed=allow_closed)
-            if not actual and allow_closed:
-                return None
-            if pane and actual != pane:
-                raise ModelConflict(PAUSED)
-        except ModelConflict:
-            self.pause(peer)
-            raise ModelConflict(PAUSED) from None
-        if state.get("model_paused") or state["sessions"].get(spec.key) != sid:
-            raise ModelConflict(PAUSED)
-        if state.get("model_bindings", {}).get(spec.key) != binding:
-            state.setdefault("model_bindings", {})[spec.key] = binding
-            self.store.save()
-        return actual
+        revision = self.revision[peer]
+
+        def guard():
+            self._guard(peer, state, revision)
+            if reason := self.blocked(peer):
+                raise RouteError(reason)
+            if self.store.get_active_spec(peer) != spec or state["sessions"].get(spec.key) != sid:
+                raise RouteError(SWITCHING)
+
+        async with self.checks.setdefault(peer, asyncio.Lock()):
+            guard()
+            retry = state.get("model_retry")
+            try:
+                if retry and (retry["key"], retry["sid"]) != (spec.key, sid):
+                    raise ModelConflict(PAUSED)
+                actual, binding = await self.inspect_model(
+                    state, spec, sid, choice, allow_closed=allow_closed and not retry
+                )
+                guard()
+                if not actual and allow_closed:
+                    return None
+                if pane and actual != pane:
+                    raise ModelConflict(PAUSED)
+            except ModelUnavailable as error:
+                guard()
+                self.defer(peer, spec, sid, error)
+                raise
+            except ModelConflict as error:
+                guard()
+                self.pause(peer, error.stage)
+                raise ModelConflict(PAUSED) from None
+            if retry or state.get("model_bindings", {}).get(spec.key) != binding:
+                state.setdefault("model_bindings", {})[spec.key] = binding
+                state.pop("model_retry", None)
+                self.store.save()
+                if retry:
+                    self._changed(peer)
+                    self._diagnose(peer, "identity", "recovered")
+            return actual
 
     async def activate(self, peer, spec, *, force_new, choice=None):
         """Phone and desktop share a single check-before-commit path."""
         state = self.store.peer(peer)
         previous_spec = self.store.get_active_spec(peer)
+        revision = self.revision[peer]
+        recovering = bool(state.get("model_paused") or state.get("model_retry"))
         old = state["sessions"].get(previous_spec.key)
         sid = state["sessions"].get(spec.key)
         created = force_new or not sid
@@ -751,7 +885,7 @@ class BotMenu:
         try:
             if not created:
                 if current.get():
-                    _, binding = await self.inspect_model(state, spec, sid, choice, allow_closed=True)
+                    _, binding = await self.inspect_model(state, spec, sid, choice, allow_closed=not recovering)
                     created = binding is None
                     if created and choice and choice.reported_sid == sid:
                         raise ModelConflict(MODEL_REFUSED)
@@ -761,16 +895,27 @@ class BotMenu:
                 spec = self.store.launch_spec(spec)
                 sid = await self.bridge._create_session(spec)
                 _, binding = await self.inspect_model(state, spec, sid, choice)
-        except ModelConflict:
+        except ModelUnavailable as error:
+            self._guard(peer, state, revision)
+            self.invalidate_models(peer)
+            if sid == old and not created:
+                self.defer(peer, previous_spec, old, error)
+                raise RouteError(PAUSED if state.get("model_paused") else RETRY) from None
+            raise RouteError(MODEL_REFUSED) from None
+        except ModelConflict as error:
+            self._guard(peer, state, revision)
             self.invalidate_models(peer)
             if sid == old:
-                self.pause(peer)
+                self.pause(peer, error.stage)
                 raise ModelConflict(PAUSED) from None
             if old:
                 await self.check_active(peer, previous_spec, old)
             raise
 
         # No await between validation, binding and the atomic state write.
+        self._guard(peer, state, revision)
+        if recovering and not binding:
+            raise RouteError(PAUSED)
         before = deepcopy(state)
         agent = self.store.settings(peer)["default_agent"]
         try:
@@ -785,19 +930,25 @@ class BotMenu:
             self.store.bind(state, spec.key, sid)
             if binding:
                 state.setdefault("model_bindings", {})[spec.key] = binding
-            resumed = state.pop("model_paused", False)
-            if force_new or resumed:
+            state.pop("model_paused", None)
+            state.pop("model_retry", None)
+            if force_new or recovering:
                 state["pending_handoff_from"] = None
             elif old and old != sid:
                 state["pending_handoff_from"] = old
+            if (recovering or (old and old != sid)) and hasattr(self.bridge, "wx"):
+                state["scoped_quotes"] = True
             self.store.set_active_spec(peer, spec)
         except BaseException:
             state.clear()
             state.update(before)
             self.store.record_default(peer, replace(spec, agent=agent))
             raise
-        if resumed:
+        self._changed(peer)
+        if recovering or (old and old != sid):
             self.generation[peer] += 1
+            if hasattr(self.bridge, "wx"):
+                self.bridge.wx.isolate_quotes()
         return sid, spec, created
 
     async def verified_source(self, peer, sid):
@@ -813,12 +964,12 @@ class BotMenu:
             return False
         try:
             native, _ = await self.inspect_model(state, source, sid)
-        except ModelConflict:
+        except (ModelConflict, ModelUnavailable):
             return False
         return native
 
     @contextlib.asynccontextmanager
-    async def scope(self, peer, *, verify_chat=False, manual=False, watcher=False):
+    async def scope(self, peer, *, verify_chat=False, manual=False, watcher=False, forward=False):
         if peer in self.changing:
             raise RouteError(SWITCHING)
         if self.store.routes.get(peer, {}).get("unconfirmed"):
@@ -830,23 +981,47 @@ class BotMenu:
                 # Embedded controllers without a configured Orca workspace.
                 yield
                 return
+            checking = verify_chat or watcher or forward
+            if checking and (reason := self.blocked(peer)):
+                raise RouteError(reason)
+            revision = self.revision[peer]
+            state = self.store.peer(peer) if checking and peer in self.store.data["peers"] else None
             try:
-                bot = self.store.active(peer, await Catalog.read(self.cli))
+                catalog = await Catalog.read(self.cli)
+                bot = self.store.active(peer, catalog)
                 if bot is None:
+                    if state:
+                        self._guard(peer, state, revision)
+                        spec = self.store.get_active_spec(peer)
+                        saved = state.get("model_bindings", {}).get(spec.key, {})
+                        if any(
+                            b.id == saved.get("bot_id") or b.worktree == saved.get("worktree")
+                            for b in catalog.choices
+                        ):
+                            self.pause(peer, "catalog")
+                            raise ModelConflict(PAUSED)
                     if peer in self.store.data["peers"] and self.store.peer(peer).get("pending_operations"):
                         raise RouteError(RESTORE)
                     raise ValueError(UNAVAILABLE)
+            except RouteError:
+                raise
+            except Exception as exc:
+                if state:
+                    self._guard(peer, state, revision)
+                    spec = self.store.get_active_spec(peer)
+                    if sid := state["sessions"].get(spec.key):
+                        error = ModelUnavailable("catalog", exc)
+                        self.defer(peer, spec, sid, error)
+                        raise error from None
+                raise RouteError(UNAVAILABLE) from None
+            if state:
+                self._guard(peer, state, revision)
+            with use(bot):
                 if verify_chat:
                     spec = self.store.get_active_spec(peer)
                     sid = self.store.peer(peer)["sessions"].get(spec.key)
-                    with use(bot):
-                        if sid:
-                            await self.check_active(peer, spec, sid)
-            except RouteError:
-                raise
-            except (OSError, RuntimeError, ValueError, KeyError, TypeError, AttributeError):
-                raise RouteError(UNAVAILABLE) from None
-            with use(bot):
+                    if sid:
+                        await self.check_active(peer, spec, sid)
                 yield
         finally:
             if not watcher:
@@ -893,6 +1068,7 @@ class BotMenu:
             None if peer in self.listing else self.shown.get(peer),
             models.shown.get(peer) if models else None,
             bool(models and peer in models.incomplete),
+            self.blocked(peer),
         )
 
     def menu_refusal(self, peer, text, stamp):
@@ -913,6 +1089,8 @@ class BotMenu:
         # A switch attempt invalidates any following, already buffered events,
         # including on failure. A later menu cannot authorize earlier events.
         stamp = stamp or self.arrival(peer)
+        if stamp.generation < self.rejected_before[peer]:
+            return self.blocked(peer) or "会话核验期间的消息未发送，请确认当前会话后重发。"
         if stamp.changing or peer in self.changing or stamp.generation != self.generation[peer]:
             return SWITCHING
         if attached and command(text) in {"/bot", "/b"}:
@@ -923,16 +1101,11 @@ class BotMenu:
         )
         if not recovery and (stamp.unconfirmed or self.store.routes.get(peer, {}).get("unconfirmed")):
             return UNAVAILABLE
-        if (
-            peer in self.store.data["peers"]
-            and self.store.peer(peer).get("model_paused")
-            and (
-                attached
-                or command(text)
-                not in {"/bot", "/b", "/model", "/models", "/m", "/new", "/reset", "/help", "/start"}
-            )
-        ):
-            return PAUSED
+        if attached or command(text) not in {
+            "/bot", "/b", "/model", "/models", "/m", "/new", "/reset", "/help", "/start"
+        }:
+            if reason := stamp.blocked or self.blocked(peer):
+                return reason
         return self.menu_refusal(peer, text, stamp) if not attached else ""
 
     async def receive(self, event, send):
@@ -965,7 +1138,7 @@ class BotMenu:
     async def watching(self, peer):
         app = self.bridge
         lock = app._peer_lock(peer)
-        if lock.locked() or app._debounce_batches.get(peer):
+        if lock.locked() or app._debounce_batches.get(peer) or self.blocked(peer):
             yield None
             return
         async with lock:
@@ -1015,11 +1188,17 @@ class BotMenu:
     async def session_for(self, peer, batch):
         # Validate all prompts, including ordinary follow-ups and legacy state.
         state = self.store.peer(peer)
-        if state.get("model_paused"):
-            raise ModelConflict(PAUSED)
+        if reason := self.blocked(peer):
+            raise RouteError(reason)
+        if any(
+            event.arrival and event.arrival.generation < self.rejected_before[peer] for event in batch
+        ):
+            raise RouteError("会话核验期间的消息未发送，请确认当前会话后重发。")
         spec = self.store.get_active_spec(peer)
         sid = state["sessions"].get(spec.key)
         pins = [event.pinned for event in batch if getattr(event, "pinned", None)]
+        if state.get("model_retry") and not sid:
+            raise RouteError(PAUSED)
         if any(pin[:3] != (current.get(), spec.key, sid) for pin in pins):
             raise RouteError(MODEL_REFUSED)
         if current.get() and sid:
@@ -1214,12 +1393,16 @@ class BotMenu:
                     route, state, spec = self.store.stage(peer, target, catalog)
                     with use(target):
                         sid = state["sessions"].get(spec.key)
-                        if not sid or not await app._session_is_alive(sid):
+                        locked = state.get("model_paused") or state.get("model_retry")
+                        if locked and not sid:
+                            raise RouteError(PAUSED)
+                        if not locked and (not sid or not await app._session_is_alive(sid)):
                             spec = self.store.launch_spec(spec)
                             sid = await app._create_session(spec)
                             if spec.key == "default" and target.id != route["original"]:
                                 route["others"][target.id]["agent"] = spec.agent
                             self.store.bind(state, spec.key, sid)
+                            state.get("model_bindings", {}).pop(spec.key, None)
                             state["pending_handoff_from"] = None
                     # Launch and rename can be slow. Revalidate the exact same
                     # Bot before committing, even for a switch without text.
@@ -1228,16 +1411,24 @@ class BotMenu:
                     with use(target):
                         _, binding = await self.inspect_model(state, spec, sid)
                         state.setdefault("model_bindings", {})[spec.key] = binding
-                        if state.pop("model_paused", False):
+                        if state.pop("model_retry", None) or state.get("model_paused"):
                             state["pending_handoff_from"] = None
                     if app._stopping:
                         return
                     if changed:
                         route["unconfirmed"] = True
                     self.store.commit(peer, route, state)
-                except ModelConflict:
+                    self._changed(peer)
+                except ModelUnavailable as error:
+                    if not changed and self.store.peer(peer)["sessions"].get(spec.key) == sid:
+                        self.defer(peer, spec, sid, error)
+                        await send(peer, PAUSED if state.get("model_paused") else RETRY)
+                    else:
+                        await send(peer, MODEL_REFUSED)
+                    return
+                except ModelConflict as error:
                     if not changed:
-                        self.pause(peer)
+                        self.pause(peer, error.stage)
                         await send(peer, PAUSED)
                     else:
                         await send(
@@ -1252,7 +1443,11 @@ class BotMenu:
                     self.invalidate_models(peer)
                     app._reset_bot_cache(peer)
                 verb = "已切换到" if changed else "当前已是"
-                await send(peer, f"{verb} {display_name(target.name)} · {spec.label}（{spec.agent}）")
+                notice = f"{verb} {display_name(target.name)} · {spec.label}（{spec.agent}）"
+                if state.get("model_paused"):
+                    notice += "\n" + PAUSED
+                    prompt = ""
+                await send(peer, notice)
                 self.store.confirmed(peer)
                 if prompt:
                     first = replace(event, text=prompt, pinned=(target, spec.key, sid))

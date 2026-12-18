@@ -657,6 +657,10 @@ class OrcaQQBridge:
                         "ok": False,
                         "error": "当前代理支持 `/compact`，但不支持附带说明。请直接发送 `/compact`。",
                     }
+                if bots.current.get():
+                    await self.bots.check_active(peer_id, spec, sid, pane=native_sid)
+            except bots.RouteError as error:
+                return {"ok": False, "error": str(error)}
             except Exception:
                 return {"ok": False, "error": "无法检查 Orca 会话状态。"}
 
@@ -686,6 +690,7 @@ class OrcaQQBridge:
                         result = await self._wait_for_native_compaction(native_sid, operation_id)
                     else:
                         if peer["sessions"].get(self.store.get_active_spec(peer_id).key) == sid:
+                            self.bots.cleared(peer_id, spec, sid)
                             peer["pending_handoff_from"] = None
                         peer["watcher_seen"][sid] = {"native_sid": native_sid, "item_id": ""}
                         await self._baseline_after_clear(peer, sid)
@@ -1067,12 +1072,13 @@ class OrcaQQBridge:
         turn: QQTurn,
     ) -> None:
         try:
-            async with self.bots.scope(peer_id):
+            async with self.bots.scope(peer_id, forward=True):
                 turn.bot = bots.current.get()
                 await self._dispatch_batch(peer_id, batch, turn)
-        except bots.RouteError:
+        except bots.RouteError as error:
+            turn.batch = []
             if not turn.superseded and not self._stopping:
-                await self._send_notice(peer_id, bots.UNAVAILABLE)
+                await self._send_notice(peer_id, str(error))
 
     async def _dispatch_batch(self, peer_id, batch, turn):
         session_id = ""
@@ -1165,7 +1171,9 @@ class OrcaQQBridge:
                 # Segments stream as they seal; warn only when nothing reached QQ.
                 logger.warning("Turn %s finished with empty reply on session %s", turn.marker, session_id)
         except Exception as exc:
-            logger.warning("QQ turn failed for %s (%s)", safe_id(peer_id), type(exc).__name__)
+            turn.batch = []  # Supersession during the notice must never requeue a rejected batch.
+            if not isinstance(exc, (bots.ModelUnavailable, bots.ModelConflict)):
+                logger.warning("QQ turn failed for %s (%s)", safe_id(peer_id), type(exc).__name__)
             if not turn.superseded and not self._stopping and not isinstance(exc, QQError):
                 with contextlib.suppress(QQError):
                     await self._send_notice(
@@ -1985,6 +1993,8 @@ class OrcaQQBridge:
     def _watcher_lane_current(self, peer_id: str, pdata: Dict[str, Any], model: str, sid: str) -> bool:
         return not (
             self._stopping
+            or pdata.get("model_paused")
+            or pdata.get("model_retry")
             or self._debounce_batches.get(peer_id)
             or self._switching[peer_id]
             or sid in self._active_turns
@@ -2099,6 +2109,8 @@ class OrcaQQBridge:
             for peer_id, pdata in list(self.store.data["peers"].items()):
                 try:
                     await self._check_watcher_peer(peer_id, pdata)
+                except (bots.ModelUnavailable, bots.ModelConflict):
+                    continue  # The shared verifier logs fixed, rate-limited reasons.
                 except Exception as exc:
                     logger.warning("QQ watcher failed for %s (%s)", safe_id(peer_id), type(exc).__name__)
 

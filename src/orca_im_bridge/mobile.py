@@ -90,6 +90,19 @@ class Choice:
         )
 
 
+class IdentityMismatch(ValueError):
+    """A positive contradiction, as opposed to missing evidence."""
+
+
+def expect_identity(row, field, expected):
+    """Optional echoes may be omitted, but an empty echo proves nothing."""
+    value = row.get(field, expected)
+    if not isinstance(value, str) or not value.strip():
+        raise ValueError("Incomplete identity")
+    if value != expected:
+        raise IdentityMismatch(field)
+
+
 async def _resolved_alias(cli, worktree, spec, live):
     """Only an unambiguous, local provider mapping can prove a typed alias."""
     response = await cli(
@@ -97,9 +110,15 @@ async def _resolved_alias(cli, worktree, spec, live):
         timeout=CATALOG_TIMEOUT, allow_error_json=True,
     )
     result = response.get("result") or {}
-    if response.get("ok") is not True or result.get("agent", spec.agent) != spec.agent:
-        return False
+    if response.get("ok") is not True or result.get("truncated") or not result.get("models"):
+        raise ValueError("Incomplete model catalog")
+    expect_identity(result, "agent", spec.agent)
+    expect_identity(result, "worktreeId", worktree)
+    if not isinstance(result["models"], list):
+        raise ValueError("Invalid model catalog")
     rows = [row for row in result["models"] if row.get("id") == spec.model]
+    if len(rows) > 1 or (rows and "resolvedModel" in rows[0] and not model_id(rows[0]["resolvedModel"])):
+        raise ValueError("Ambiguous model alias")
     return (
         len(rows) == 1
         and rows[0].get("available") is not False
@@ -108,23 +127,29 @@ async def _resolved_alias(cli, worktree, spec, live):
     )
 
 
-async def verify_model(cli, native, worktree, sid, pane, spec, saved, choice=None):
+async def verify_model(cli, native, worktree, sid, pane, spec, saved, choice=None, *, bot_id=None):
     """Check both the saved request and the option shown to the phone.
 
     Persist only identities. Never authorize a different live model because
     the same logical chat, native pane or agent happened to survive.
     """
-    spec.validate_target()
+    try:
+        spec.validate_target()
+    except ValueError:
+        raise IdentityMismatch("preset") from None
     request = [spec.agent, spec.model, spec.effort]
     if saved and saved["request"] != request:
-        raise ValueError("Model preset changed")
+        raise IdentityMismatch("preset")
     options = await native("agentSession.options", {"sessionId": pane}, timeout=5)
-    if (
-        options.get("ok") is False
-        or options.get("sessionId", pane) != pane
-        or options.get("agent", spec.agent) != spec.agent
-    ):
+    if options.get("ok", True) is not True:
         raise ValueError("Unconfirmed options")
+    for row in (options, options.get("current") or {}):
+        expect_identity(row, "sessionId", pane)
+        if bot_id:
+            expect_identity(row, "botId", bot_id)
+        expect_identity(row, "orcaSessionId", sid)
+        expect_identity(row, "agent", spec.agent)
+        expect_identity(row, "worktreeId", worktree)
     live = options.get("current")
     if live is None and "current" not in options and isinstance(options.get("conversationCommands"), list):
         # Older adapters expose conversation commands but no live options.
@@ -132,38 +157,34 @@ async def verify_model(cli, native, worktree, sid, pane, spec, saved, choice=Non
     if not isinstance(live, dict):
         raise ValueError("Missing live options")
     model, effort = live.get("model"), live.get("effort")
-    if model == "" and not spec.model:
-        model = None
-    if live.get("agent", spec.agent) != spec.agent or (model is not None and not model_id(model)):
+    if not model_id(model) and ("current" in options or (saved and saved["model"])):
         raise ValueError("Unconfirmed agent or model")
+    if saved and saved["model"] and model != saved["model"]:
+        raise IdentityMismatch("model")
     if effort not in (None, "") and not effort_id(effort):
         raise ValueError("Invalid live effort")
-    if saved and saved["model"] and model != saved["model"]:
-        raise ValueError("Live model changed")
     if choice and (choice.spec.agent != spec.agent or not choice.matches(sid, model, effort)):
-        raise ValueError("Menu choice changed")
+        raise IdentityMismatch("menu")
     if spec.effort and effort and spec.effort != effort:
-        raise ValueError("Effort changed")
-    if spec.model and not model and "current" in options:
-        raise ValueError("Incomplete live options")
+        raise IdentityMismatch("effort")
     if spec.model and model and model != spec.model and not (saved and saved["model"] == model):
         # A numbered selection is bound to the receipt, never a later catalog.
         if choice and choice.spec.model == spec.model:
             if choice.resolved_model != model:
-                raise ValueError("Menu alias changed")
+                raise IdentityMismatch("alias")
         elif not await _resolved_alias(cli, worktree, spec, model):
-            raise ValueError("Unconfirmed model alias")
+            raise IdentityMismatch("alias")
     binding = {"sid": sid, "request": request, "model": model}
     # Orca may expose an Antigravity family and level as separate fields.
     # Pin a reported level even for a Bot default. Never derive it from the ID.
-    if spec.agent == "antigravity":
-        expected = spec.effort or (choice and choice.spec.effort)
-        if model and expected and expected != effort:
-            raise ValueError("Unconfirmed effort")
-        if saved and saved.get("effort") and saved["effort"] != effort:
-            raise ValueError("Live effort changed")
-        if effort:
-            binding["effort"] = effort
+    expected = spec.effort or (choice and choice.spec.effort)
+    pinned = saved and saved.get("effort")
+    if not effort and (pinned or (model and spec.agent == "antigravity" and expected)):
+        raise ValueError("Unconfirmed effort")
+    if pinned and pinned != effort:
+        raise IdentityMismatch("effort")
+    if effort:
+        binding["effort"] = effort
     return binding
 
 
@@ -399,6 +420,8 @@ class ModelMenu:
         menu = render(active, sid, current, catalog, truncated, self.presets)
         if state.get("model_paused"):
             menu = replace(menu, text="转发已暂停。请核对后选模型，或发 /new 序号 新建。\n" + menu.text)
+        elif state.get("model_retry"):
+            menu = replace(menu, text="模型会话待复查，请发 /status 确认后重发。\n" + menu.text)
         return menu
 
     async def show(self, peer, send):

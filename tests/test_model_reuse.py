@@ -355,7 +355,7 @@ class ReuseTests(unittest.IsolatedAsyncioTestCase):
             self.assertIn("/new", await self.send(self.app(module, app.config), "still-blocked"))
             self.assertFalse(self.writes())
 
-    async def test_live_options_lost_before_handoff_require_explicit_recovery(self):
+    async def test_live_options_lost_before_handoff_stay_blocked_while_unverified(self):
         r = self.runtime
         native = r.native
         for app, module in self.channels():
@@ -369,9 +369,10 @@ class ReuseTests(unittest.IsolatedAsyncioTestCase):
                 return await native(method, params, **kwargs)
 
             with patch.object(r, "native", timeout):
-                self.assertIn("/new", await self.send(app, "options-lost"))
-            app = self.app(module, app.config)
-            self.assertIn("/model", await self.send(app, "no-auto-resume"))
+                self.assertIn("自动复查", await self.send(app, "options-lost"))
+                app = self.app(module, app.config)
+                self.assertIn("/model", await self.send(app, "no-auto-resume"))
+                self.assertIsNone(self.disk(app)["pending_handoff_from"])
             self.no_dispatch()
             self.assertEqual(await self.send(app, "/model " + KEY + " verified"), "answer")
             self.assertEqual(r.sent()[-1][1], target)

@@ -281,7 +281,9 @@ class FullModelTests(unittest.IsolatedAsyncioTestCase):
             self.reset_trace()
             for invalid in (False, "bad\nid", "a\u200b:b", "x" * 201, LOW):
                 self.launched[pane] = (AGENT, invalid)
-                self.assertIn("/new", await self.send(app, "do-not-send"))
+                notice = await self.send(app, "do-not-send")
+                self.assertIn("未发送", notice)
+                self.assertIn("/new" if config.model_id(invalid) else "自动复查", notice)
                 self.no_dispatch()
                 self.launched[pane] = (AGENT, HIGH)
                 await self.send(app, "/m default")

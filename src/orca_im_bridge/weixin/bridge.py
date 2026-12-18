@@ -189,7 +189,9 @@ class OrcaWeixinBridge:
             on_message=self.on_weixin_message,
         )
         self.wx.inbound_gate = self.bots
-        if any(r["others"] for r in self.store.routes.values()):
+        if any(r["others"] for r in self.store.routes.values()) or any(
+            p.get("scoped_quotes") or p.get("model_paused") for p in self.store.data["peers"].values()
+        ):
             self.wx.isolate_quotes()
         self._peer_locks: Dict[str, asyncio.Lock] = {}
         self._busy_peers: set[str] = set()  # peers executing a foreground turn or context command
@@ -245,6 +247,8 @@ class OrcaWeixinBridge:
 
     async def _seed_sessions(self, owner_uid):
         p = self.store.peer(owner_uid)
+        if p.get("model_paused") or p.get("model_retry"):
+            return
         initial_sid = str(self.config.get("initial_session_id") or "").strip()
         if initial_sid and self.store.original(owner_uid) and not p["sessions"].get(DEFAULT_MODEL_KEY):
             if await self._session_is_alive(initial_sid):
@@ -452,14 +456,15 @@ class OrcaWeixinBridge:
             return True
 
         if cmd in {"/status"}:
-            sid, spec, _ = await self.ensure_peer_session(peer_id)
-            state, _ = await self._get_session_show(sid)
+            spec = self.store.get_active_spec(peer_id)
+            sid = self.store.peer(peer_id)["sessions"].get(spec.key)
+            state, _ = await self._get_session_show(sid) if sid else ("none", 0)
             busy = sid in self._active_turns or state == "working"
             msg = (
                 f"📡 **{bots.name(BOT_NAME)} 微信网关状态**\n"
                 f"- **状态**：{'⏳ 思考/执行中 (`working`)' if busy else '✅ 空闲就绪 (`idle`)'}\n"
                 f"- **当前模型**：`{spec.key}` ({spec.label})\n"
-                f"- **Orca 会话 ID**：`{sid}`\n"
+                f"- **Orca 会话 ID**：`{sid or '尚未创建'}`\n"
                 f"- **微信账号**：`{self.account_id}`"
             )
             await self.wx.send_text(peer_id, msg)
@@ -571,9 +576,13 @@ class OrcaWeixinBridge:
                         "ok": False,
                         "error": "当前代理支持 `/compact`，但不支持附带说明。请直接发送 `/compact`。",
                     }
+                if bots.current.get():
+                    await self.bots.check_active(peer_id, spec, sid, pane=native_sid)
                 _, previous_text = await self._read_session_state_and_last_assistant(sid)
-            except Exception as exc:
-                return {"ok": False, "error": f"无法检查 Orca 会话状态：{exc}"}
+            except bots.RouteError as error:
+                return {"ok": False, "error": str(error)}
+            except Exception:
+                return {"ok": False, "error": "无法检查 Orca 会话状态。"}
 
             self._active_turns[sid] += 1
             stop_typing = asyncio.Event()
@@ -621,6 +630,7 @@ class OrcaWeixinBridge:
                         result = await self._wait_for_native_compaction(native_sid, operation_id)
                     else:
                         if peer["sessions"].get(self.store.get_active_spec(peer_id).key) == sid:
+                            self.bots.cleared(peer_id, spec, sid)
                             peer["pending_handoff_from"] = None
                         result = {
                             "ok": True,
@@ -967,12 +977,13 @@ class OrcaWeixinBridge:
         turn: WeixinTurn,
     ) -> None:
         try:
-            async with self.bots.scope(peer_id):
+            async with self.bots.scope(peer_id, forward=True):
                 turn.bot = bots.current.get()
                 await self._dispatch_batch(peer_id, batch, turn)
-        except bots.RouteError:
+        except bots.RouteError as error:
+            turn.batch = []
             if not turn.superseded and not self._stopping:
-                await self.wx.send_text(peer_id, bots.UNAVAILABLE)
+                await self.wx.send_text(peer_id, str(error))
 
     async def _dispatch_batch(self, peer_id, batch, turn):
         stop_typing = asyncio.Event()
@@ -1061,7 +1072,9 @@ class OrcaWeixinBridge:
             if not replies:
                 logger.warning("Turn %s finished with empty reply on session %s", turn.marker, session_id)
         except Exception as exc:
-            logger.error("Weixin turn failed for %s (%s)", safe_id(peer_id), type(exc).__name__)
+            turn.batch = []  # Supersession during the notice must never requeue a rejected batch.
+            if not isinstance(exc, (bots.ModelUnavailable, bots.ModelConflict)):
+                logger.error("Weixin turn failed for %s (%s)", safe_id(peer_id), type(exc).__name__)
             if not turn.superseded:
                 with contextlib.suppress(Exception):
                     await self.wx.send_text(
@@ -1635,6 +1648,8 @@ class OrcaWeixinBridge:
                         current_key = self.store.get_active_spec(peer_id).key
                         if (
                             current_key != active_key
+                            or pdata.get("model_paused")
+                            or pdata.get("model_retry")
                             or pdata["sessions"].get(current_key) != sid
                             or sid in self._active_turns
                             or self._debounce_batches.get(peer_id)
@@ -1651,6 +1666,8 @@ class OrcaWeixinBridge:
                         if sid in self._active_turns or self._debounce_batches.get(peer_id):
                             continue
                         for _, items in async_replies:
+                            if pdata.get("model_paused") or pdata.get("model_retry"):
+                                break
                             if all(
                                 str(item.get("itemId") or "")
                                 in set((pdata.get("delivered_assistant_item_ids") or {}).get(sid) or [])
@@ -1669,8 +1686,10 @@ class OrcaWeixinBridge:
                                 )
             except asyncio.CancelledError:
                 break
+            except (bots.ModelUnavailable, bots.ModelConflict):
+                continue  # The shared verifier logs fixed, rate-limited reasons.
             except Exception as exc:
-                logger.debug("async watcher error: %s", exc)
+                logger.debug("async watcher error (%s)", type(exc).__name__)
 
     # --- Local Unix Socket IPC (`wx-ctl`) ---
 
