@@ -1714,7 +1714,11 @@ class OrcaWeixinBridge:
                     if failed_start:
                         if await self._settle_start_failure(turn, page, action="watch", sent_ids=delivered_ids):
                             return "success", delivered_ids
-                        raise RuntimeError("Orca 未能启动本轮，请在 Orca 查看会话。")
+                        raise bots.RouteError(
+                            "⚠️ Orca 启动失败。请在桌面查看本轮，可直接重试原消息。"
+                            "自首次提交起 30 分钟内，桥会尝试回传核验通过的重试结果。"
+                            "若改发新消息，桥会先撤回尚未重试的原草稿。"
+                        )
                     peer = self.store.peer(turn.peer_id) if turn.peer_id else None
                     if peer is not None and turn.turn_item_id:
                         scoped = [

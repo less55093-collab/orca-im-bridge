@@ -34,6 +34,7 @@ The Bot automatically discovers its home workspace and installs the local servic
 Both independent processes reject group chats. The bridge forwards completed segments by `itemId` and `sequence`, retries at completion and tracks delivered items. Network failures, quotas and restarts can still cause missing or duplicate delivery.
 
 - WeChat combines text messages sent within 1.2 seconds of each other. After receiving an image or file it waits five seconds for a caption. Continuous input is split into batches of at most 15 seconds. Follow-ups wait in order for the current turn to finish. A restart discards locally queued messages.
+- If Orca fails to start, retry the original message on desktop. Within 30 minutes of the first submission, the WeChat bridge can forward the result after checking the submission, queue ID, content and session identity. It never reruns the task. If the delivery receipt is uncertain, check Orca. A fresh message withdraws an unchanged failed draft that has not been retried. A follow-up queued before the failure cannot withdraw that draft.
 - QQ retains the 1.2-second window. Before dispatch, a new message carries all pending bubbles forward in order. After dispatch, a follow-up requests cancellation of active work.
 
 ```text

@@ -57,7 +57,7 @@ class DesktopRetryTests(unittest.IsolatedAsyncioTestCase):
         with patch.object(self.runtime, "on_send", fail):
             await self.send(app, "synthetic-private-input")
         if not immediate:
-            self.assertIn("失败", str(app.sender.send_text.await_args_list))
+            self.assertIn("启动失败", str(app.sender.send_text.await_args_list))
             self.assertIn(self.op, str(self.disk(app)["pending_operations"]))
             self.assertNotIn("synthetic-private-input", str(self.disk(app)))
             app.sender.send_text.reset_mock()
