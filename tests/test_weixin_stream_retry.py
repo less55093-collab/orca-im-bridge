@@ -48,7 +48,7 @@ class StreamRetryTests(unittest.IsolatedAsyncioTestCase):
 
     async def asyncSetUp(self):
         self.peer()
-        self.path = Path(self.temp.name) / LOG
+        self.path = Path(self.temp.name).resolve() / LOG
         self.log(START, ORIGINAL, FAILURE, RESUME)
         logs = patch.object(stream_retry, "_log_dir", return_value=self.path.parent)
         self.lookup = logs.start()
@@ -73,7 +73,7 @@ class StreamRetryTests(unittest.IsolatedAsyncioTestCase):
         sent = await self.run_turn(*windows)
         self.assertEqual(sent, ["progress", "answer"])
         self.assertEqual(self.bridge.wx.texts, [("owner", "先查记录。"), ("owner", "完整的重写答案。")])
-        self.assertEqual(self.peer()["delivered_assistant_item_ids"]["sid"], sent)
+        self.assertEqual(self.bridge.store.peer("owner")["delivered_assistant_item_ids"]["sid"], sent)
 
     async def test_does_not_submit_partial_when_boundary_precedes_next_reasoning(self):
         self.assertEqual(await self.run_turn(self.rows[:2], self.rows), ["answer"])
