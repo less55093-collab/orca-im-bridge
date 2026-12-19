@@ -272,7 +272,7 @@ class DispatchBoundaryTests(unittest.IsolatedAsyncioTestCase):
                 return await original(method, params, **kwargs)
 
             with patch.object(r, "native", delayed):
-                await self.send(app, "pre-pause", wait=False)
+                await self.send(app, "/stop" if hasattr(app, "wx") else "pre-pause", wait=False)
                 await asyncio.wait_for(started.wait(), 1)
                 if cancel:
                     next(iter(app._interrupt_tasks.values())).cancel()

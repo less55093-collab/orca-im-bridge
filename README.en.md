@@ -31,7 +31,10 @@ The Bot automatically discovers its home workspace and installs the local servic
 | Files | Images, videos and documents up to 100 MiB outbound | Images and documents up to 3,700,000 bytes outbound |
 | Limits | Sign in again after expiry. Proactive sends may need a DM first | Limited passive reply count and window. The bridge reserves capacity for the final answer when possible |
 
-Both independent processes reject group chats and batch bubbles over 1.2 seconds. Before dispatch, a new message carries all pending bubbles forward in order, even after the debounce window. After dispatch a follow-up requests cancellation of active work. Actions already performed cannot be undone by cancellation. The bridge forwards completed segments by `itemId` and `sequence`, retries at completion and tracks delivered items. Network failures, quotas and restarts can still cause missing or duplicate delivery.
+Both independent processes reject group chats. The bridge forwards completed segments by `itemId` and `sequence`, retries at completion and tracks delivered items. Network failures, quotas and restarts can still cause missing or duplicate delivery.
+
+- WeChat combines text messages sent within 1.2 seconds of each other. After receiving an image or file it waits five seconds for a caption. Continuous input is split into batches of at most 15 seconds. Follow-ups wait in order for the current turn to finish. A restart discards locally queued messages.
+- QQ retains the 1.2-second window. Before dispatch, a new message carries all pending bubbles forward in order. After dispatch, a follow-up requests cancellation of active work.
 
 ```text
 WeChat ⇄ iLink / CDN ⇄ weixin daemon ─┐
@@ -109,7 +112,7 @@ Alternatively use `--app-secret-env VARIABLE_NAME` or `--app-secret-file /secure
 
 ## Commands
 
-| DM on either channel | Effect |
+| Phone command | Effect |
 |---|---|
 | `/help` | Show phone commands |
 | `/bot` or `/b` | Refresh available local Bots. An arrow marks the current one |
@@ -123,6 +126,7 @@ Alternatively use `--app-secret-env VARIABLE_NAME` or `--app-secret-file /secure
 | `/compact [focus]` | Request compaction where supported |
 | `/clear` | Clear context while keeping logical ID and model. Disk history remains |
 | `/status` | Inspect chat and activity |
+| `/stop` (WeChat only) | Discard waiting WeChat messages and request a stop for the current WeChat turn. Send it alone. Completed actions cannot be undone |
 
 **Switching Bots.** The bound owner can use local Bots and their tools with the signed-in Orca user's permissions. The menu requires a unique local Bot home. View `/bot` before using numbers. They expire after 10 minutes and on restart. A bare number is a chat message. Wait for pending turns and commands to finish, switch with text alone and wait for confirmation before sending files. Refresh if discovery fails or a Bot is paused or replaced. If switch confirmation fails, forwarding pauses until you check the selection with `/bot`.
 

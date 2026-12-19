@@ -153,7 +153,7 @@ class OperationTests(unittest.IsolatedAsyncioTestCase):
                 return await native(method, params, **kwargs)
 
             with patch.object(r, "native", hold):
-                await self.send(app, "blocked-replacement", wait=False)
+                await self.send(app, "/stop" if hasattr(app, "wx") else "blocked-replacement", wait=False)
                 await asyncio.wait_for(started.wait(), 1)
                 await self.conflict(app, pane)
                 release.set()
@@ -196,7 +196,7 @@ class OperationTests(unittest.IsolatedAsyncioTestCase):
                 running.update(state="interrupted", outcome="cancellation")
 
             with patch.object(r, "on_cancel", cancel):
-                await self.send(app, "replacement", wait=False)
+                await self.send(app, "/stop" if hasattr(app, "wx") else "replacement", wait=False)
                 await asyncio.wait_for(started.wait(), 1)
                 await self.conflict(app, pane)
                 release.set()
@@ -223,6 +223,8 @@ class OperationTests(unittest.IsolatedAsyncioTestCase):
 
                 self.reset_trace()
                 with patch.object(r, "on_cancel", cancel):
+                    if hasattr(app, "wx"):
+                        await self.send(app, "/stop")
                     self.assertEqual(await self.send(app, "fresh"), "answer")
                 expected = "agentSession.queuedMessageDelete" if queued else "agentSession.cancel"
                 self.assertEqual([op for _, op, _ in self.writes()], [expected, "agentSession.send"])

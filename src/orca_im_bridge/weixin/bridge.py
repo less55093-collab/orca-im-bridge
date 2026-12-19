@@ -74,6 +74,8 @@ def configure(config):
 configure(runtime("weixin"))
 
 TURN_DEBOUNCE_SECONDS = 1.2
+MEDIA_DEBOUNCE_SECONDS = 5.0
+MAX_BATCH_SECONDS = 15.0
 TURN_TIMEOUT_SECONDS = 1800.0
 TURN_POLL_SECONDS = 1.0
 INTERRUPT_TIMEOUT_SECONDS = 25.0
@@ -84,7 +86,6 @@ TYPING_KEEPALIVE_SECONDS = 8.0
 CONTEXT_COMMAND_TIMEOUT_SECONDS = 195.0
 ORCA_CONVERSATION_COMMAND = "agentSession.conversationCommand"
 WX_FILE_TAG_RE = re.compile(r"\[WX_FILE:([^\]]+)\]")
-SLASH_COMMAND_RE = re.compile(r"^/[a-zA-Z][a-zA-Z0-9_-]*(?:\s|$)")
 TERMINAL_TURN_STATES = frozenset({"completed", "interrupted", "unverifiable"})
 WX_TURN_RE = re.compile(
     r"^(?:\[wx-turn:([0-9a-f]{12})\]|"
@@ -93,6 +94,19 @@ WX_TURN_RE = re.compile(
 )
 
 logger = logging.getLogger("orca.weixin.bridge")
+
+
+@dataclasses.dataclass(eq=False)
+class _QueuedBatch:
+    # Stay visible to Bot, model and context barriers until the peer lock is held.
+    events: List[InboundWeixinMessage]
+    ready_at: float
+    limit: float
+    task: asyncio.Task[None] | None = dataclasses.field(default=None, repr=False)
+
+    @property
+    def pinned(self):
+        return any(event.pinned for event in self.events)
 
 
 @dataclasses.dataclass
@@ -222,8 +236,9 @@ class OrcaWeixinBridge:
         self._active_turns: Counter[str] = Counter()
         self._recent_manual_hashes: Dict[str, List[Tuple[str, float]]] = {}
         self._attachment_delivery: Dict[Tuple[str, str], set[str]] = {}
-        self._debounce_batches: Dict[str, List[InboundWeixinMessage]] = {}
-        self._debounce_tasks: Dict[str, asyncio.Task[None]] = {}
+        self._debounce_batches: Dict[str, List[_QueuedBatch]] = {}
+        self._switching_model: Counter[str] = Counter()
+        self._prompt_commands: Dict[asyncio.Task, str | None] = {}
         self._foreground: Dict[str, Tuple[WeixinTurn, asyncio.Task[None]]] = {}
         # Use the native session ID, so a pane moved by /clear has its own lane.
         self._pending_orca: Dict[bots.Lane, WeixinTurn] = {}
@@ -312,7 +327,6 @@ class OrcaWeixinBridge:
             with contextlib.suppress(asyncio.CancelledError):
                 await self._watcher_task
         await asyncio.gather(*tasks, return_exceptions=True)
-        self._debounce_tasks.clear()
         self._debounce_batches.clear()
         self._interrupt_tasks.clear()
         self._pending_orca.clear()
@@ -465,6 +479,12 @@ class OrcaWeixinBridge:
         if bots.command(raw) in {"/bot", "/b"}:
             await self.bots.handle(event, self.wx.send_text)
             return True
+        if bots.command(raw) == "/stop":
+            if raw.lower() != "/stop" or event.media_paths:
+                await self.wx.send_text(event.chat_id, "请单独发送 /stop，附带的文字和文件未转发。")
+            else:
+                await self._stop_weixin(event.chat_id)
+            return True
         if not raw.startswith("/") or event.media_paths:
             return False
         parts = raw.split(None, 2)
@@ -478,7 +498,7 @@ class OrcaWeixinBridge:
             return True
 
         if cmd in {"/help", "/start"}:
-            await self.wx.send_text(peer_id, HELP)
+            await self.wx.send_text(peer_id, HELP + "\n/stop 停止当前微信任务并清空待发消息")
             return True
 
         if cmd in {"/model", "/models", "/m"} and len(parts) == 1:
@@ -489,10 +509,12 @@ class OrcaWeixinBridge:
             spec = self.store.get_active_spec(peer_id)
             sid = self.store.peer(peer_id)["sessions"].get(spec.key)
             state, _ = await self._get_session_show(sid) if sid else ("none", 0)
-            busy = sid in self._active_turns or state == "working"
+            waiting = sum(len(b.events) for b in self._debounce_batches.get(peer_id, ()))
+            busy = sid in self._active_turns or state == "working" or peer_id in self._foreground
             msg = (
                 f"📡 **{bots.name(BOT_NAME)} 微信网关状态**\n"
                 f"- **状态**：{'⏳ 思考/执行中 (`working`)' if busy else '✅ 空闲就绪 (`idle`)'}\n"
+                f"- **微信待发送**：{waiting} 条（/stop 停止任务并清空待发消息）\n"
                 f"- **当前模型**：`{spec.key}` ({spec.label})\n"
                 f"- **Orca 会话 ID**：`{sid or '尚未创建'}`\n"
                 f"- **微信账号**：`{self.account_id}`"
@@ -759,6 +781,16 @@ class OrcaWeixinBridge:
         self.wx.isolate_quotes()
 
     async def _handle_message(self, event):
+        task = asyncio.current_task()
+        # A first prompt can still be waiting for a model lookup or its notice.
+        cmd = bots.command(event.text)
+        selecting = not event.media_paths and (
+            cmd in {"/new", "/reset"} or (cmd in {"/m", "/model", "/models"} and len(event.text.split()) > 1)
+        )
+        if selecting:
+            self._switching_model[event.chat_id] += 1
+            if len(event.text.split(None, 2)) == 3:
+                self._prompt_commands[task] = event.chat_id
         try:
             if await self.bots.handle_command(event):
                 return
@@ -768,8 +800,64 @@ class OrcaWeixinBridge:
         except Exception:
             await self.wx.send_text(event.chat_id, "⚠️ 微信指令执行失败，请稍后重试。")
             return
-        is_slash_command = SLASH_COMMAND_RE.match((event.text or "").lstrip()) is not None
-        await self._enqueue_turn(event, interrupt=not is_slash_command)
+        finally:
+            if selecting:
+                self._switching_model[event.chat_id] -= 1
+                self._prompt_commands.pop(task, None)
+        await self._enqueue_turn(event)
+
+    async def _stop_weixin(self, peer_id: str) -> None:
+        # No await until all work that existed at the time of /stop is fenced.
+        batches = self._debounce_batches.pop(peer_id, [])
+        if batches and batches[0].task:
+            batches[0].task.cancel()
+        dropped = sum(len(batch.events) for batch in batches)
+        for task, peer in self._prompt_commands.items():
+            if peer == peer_id:
+                self._prompt_commands[task] = None
+                dropped += 1
+        prefix = f"已清除 {dropped} 条待发消息。" if dropped else ""
+        foreground = self._foreground.get(peer_id)
+        if foreground:
+            turn, _ = foreground
+            self._supersede_foreground(peer_id)
+        else:
+            # A timed-out waiter may have left an acknowledged native queue
+            # entry. Never search another chat or reconstruct a stop on restart.
+            state = self.store.peer(peer_id)
+            sid = state["sessions"].get(self.store.get_active_spec(peer_id).key)
+            candidates = [
+                t for key, t in self._pending_orca.items()
+                if key[0] == peer_id and sid and t.store_sid == sid
+            ]
+            if len(candidates) != 1:
+                if candidates or sid in state.get("pending_operations", {}):
+                    message = "有待核实的历史请求，请在 Orca 检查执行状态。"
+                else:
+                    message = "没有正在执行的微信任务。"
+                await self.wx.send_text(peer_id, prefix + message)
+                return
+            turn = candidates[0]
+
+        key = bots.lane(peer_id, turn.native_sid, turn.bot)
+        if self._pending_orca.get(key) is not turn or not turn.dispatch_started:
+            message = "当前微信任务已结束或已停止投递。"
+        elif turn.reconcile_only:
+            message = "投递状态未确认，请在 Orca 检查任务是否仍在运行。"
+        else:
+            task = self._interrupt_tasks.get(key)
+            if task is None or task.done():
+                task = self._start_interrupt(key, turn)
+            message = "无法确认微信任务已停止，请在 Orca 检查。"
+            try:
+                await asyncio.shield(task)
+                message = "当前微信任务已结束或已撤回。"
+            except asyncio.CancelledError:
+                if not task.cancelled() or self._stopping:
+                    raise
+            except Exception as exc:
+                logger.warning("Weixin stop unconfirmed (%s)", type(exc).__name__)
+        await self.wx.send_text(peer_id, prefix + message)
 
     def _supersede_foreground(self, peer_id: str) -> None:
         foreground = self._foreground.get(peer_id)
@@ -779,16 +867,6 @@ class OrcaWeixinBridge:
         if turn.superseded or task.done():
             return
         turn.superseded = True
-        if not turn.operation_id and turn.batch:
-            self._debounce_batches.setdefault(peer_id, [])[:0] = turn.batch
-            if peer_id not in self._debounce_tasks:
-                self._schedule_flush(peer_id)
-        key = bots.lane(peer_id, turn.native_sid, turn.bot)
-        if (
-            self._pending_orca.get(key) is turn and key not in self._interrupt_tasks
-            and turn.dispatch_started and not turn.reconcile_only
-        ):
-            self._start_interrupt(key, turn)
         if not turn.stopping:
             task.cancel()
 
@@ -801,46 +879,73 @@ class OrcaWeixinBridge:
         ):
             sid = await self.bots.busy_session(peer_id, spec, choice)
             return sid, spec, False
-        self._supersede_foreground(peer_id)
-        async with self._peer_lock(peer_id):
-            return await self.bots.activate(peer_id, spec, force_new=force_new, choice=choice)
-
-    async def _enqueue_turn(self, event: InboundWeixinMessage, *, interrupt: bool = True) -> None:
-        if self._stopping:
-            return
-        peer_id = event.chat_id
-        self._debounce_batches.setdefault(peer_id, []).append(event)
-        if interrupt:
-            self._supersede_foreground(peer_id)
-        self._schedule_flush(peer_id)
-
-    def _schedule_flush(self, peer_id):
-        existing = self._debounce_tasks.get(peer_id)
-        if existing and not existing.done():
-            existing.cancel()
-        task = asyncio.create_task(self._flush_debounced_batch(peer_id), name="weixin-debounce")
-        self._debounce_tasks[peer_id] = task
-        self._track_turn_task(task)
-
-    async def _flush_debounced_batch(self, peer_id: str) -> None:
-        task = asyncio.current_task()
+        if (
+            peer_id in self._foreground or self._debounce_batches.get(peer_id)
+            or any(
+                k[0] == peer_id and not task.done() and k in self._pending_orca
+                and not self._pending_orca[k].reconcile_only
+                for k, task in self._interrupt_tasks.items()
+            )
+        ):
+            raise bots.RouteError("还有微信消息正在处理，请等回复或先发 /stop 再切换。")
+        self._switching_model[peer_id] += 1
         try:
-            await asyncio.sleep(TURN_DEBOUNCE_SECONDS)
-            # Keep the lock through typing cleanup. Even a delayed stop-typing
-            # request must finish before this peer's next keepalive starts.
             async with self._peer_lock(peer_id):
-                batch = self._debounce_batches.pop(peer_id)
-                self._debounce_tasks.pop(peer_id)
-                turn = WeixinTurn(peer_id=peer_id, batch=batch)
-                self._foreground[peer_id] = (turn, task)
-                try:
-                    await self._execute_turn_batch(peer_id, batch, turn)
-                finally:
-                    del self._foreground[peer_id]
+                return await self.bots.activate(peer_id, spec, force_new=force_new, choice=choice)
         finally:
-            if self._debounce_tasks.get(peer_id) is task:
-                self._debounce_tasks.pop(peer_id, None)
-                self._debounce_batches.pop(peer_id, None)
+            self._switching_model[peer_id] -= 1
+
+    async def _enqueue_turn(self, event: InboundWeixinMessage, *, interrupt: bool = False) -> None:
+        # BotMenu uses the same call signature for both gateways. On WeChat
+        # only the explicit /stop command may interrupt a live operation.
+        peer_id = event.chat_id
+        task = asyncio.current_task()
+        if self._stopping or self._prompt_commands.get(task, peer_id) is None:
+            return
+        if (
+            (self._switching_model[peer_id] and task not in self._prompt_commands)
+            or (peer_id in self._busy_peers and peer_id not in self._foreground)
+        ):
+            await self.wx.send_text(peer_id, "正在切换或整理会话，本条消息未发送。请确认会话后再发。")
+            return
+        now = asyncio.get_running_loop().time()
+        delay = MEDIA_DEBOUNCE_SECONDS if event.media_paths else TURN_DEBOUNCE_SECONDS
+        queue = self._debounce_batches.setdefault(peer_id, [])
+        if queue and now < queue[-1].ready_at and (not event.media_paths or now + delay <= queue[-1].limit):
+            tail = queue[-1]
+            tail.events.append(event)
+            # A caption must not shorten the media window. Bound continuous bursts.
+            tail.ready_at = min(tail.limit, max(tail.ready_at, now + delay))
+            return
+        queue.append(_QueuedBatch([event], now + delay, now + MAX_BATCH_SECONDS))
+        if len(queue) == 1:
+            self._start_batch(peer_id, queue[0])
+
+    def _start_batch(self, peer_id: str, batch: _QueuedBatch) -> None:
+        batch.task = asyncio.create_task(self._flush_debounced_batch(peer_id, batch), name="weixin-debounce")
+        self._track_turn_task(batch.task)
+
+    async def _flush_debounced_batch(self, peer_id: str, batch: _QueuedBatch) -> None:
+        loop = asyncio.get_running_loop()
+        while (delay := batch.ready_at - loop.time()) > 0:
+            await asyncio.sleep(delay)
+        # Only the head may wait for the lock. Even if the event loop wakes
+        # late, expired batches keep their order and their original deadlines.
+        async with self._peer_lock(peer_id):
+            queue = self._debounce_batches.get(peer_id)
+            if not queue or queue[0] is not batch or self._stopping:
+                return
+            queue.pop(0)
+            if queue:
+                self._start_batch(peer_id, queue[0])
+            else:
+                del self._debounce_batches[peer_id]
+            turn = WeixinTurn(peer_id=peer_id, batch=batch.events)
+            self._foreground[peer_id] = (turn, asyncio.current_task())
+            try:
+                await self._execute_turn_batch(peer_id, batch.events, turn)
+            finally:
+                del self._foreground[peer_id]
 
     async def _typing_keepalive(self, peer_id: str, stop_event: asyncio.Event) -> None:
         while not stop_event.is_set():
@@ -968,7 +1073,7 @@ class OrcaWeixinBridge:
             del self._interrupt_tasks[key]
 
     def _start_interrupt(self, key: bots.Lane, turn: WeixinTurn) -> asyncio.Task[None]:
-        # Supersession often originates in an unscoped gateway callback.
+        # /stop originates in an unscoped gateway callback.
         with bots.use(turn.bot):
             task = asyncio.create_task(self._interrupt_turn(key, turn), name="weixin-interrupt")
         self._interrupt_tasks[key] = task
@@ -984,41 +1089,19 @@ class OrcaWeixinBridge:
         return task
 
     async def _settle_previous_turn(self, key: bots.Lane) -> None:
-        # Retire work from other sessions in the background. Only the target
-        # session's Stop can hold its next send behind the native barrier.
-        for old_key, previous in list(self._pending_orca.items()):
-            if old_key[0] != key[0] or old_key == key or old_key[2:] != key[2:]:
-                continue
-            if previous.reconcile_only or not previous.dispatch_started:
-                continue
-            if previous.bot and previous.store_sid not in self.store.peer(key[0])["sessions"].values():
-                continue
-            task = self._interrupt_tasks.get(old_key)
-            if task is None or task.done():
-                task = self._start_interrupt(old_key, previous)
-            task.add_done_callback(lambda done, lane=old_key: self._forget_interrupt(lane, done))
-
-        previous = self._pending_orca.get(key)
+        # Join an explicit stop, but never turn a follow-up into a cancel
+        # (including after a timeout or on another model's native pane).
         task = self._interrupt_tasks.get(key)
-        if task is not None and (task.done() or previous is None):
-            self._forget_interrupt(key, task)
-            task = None
-        if previous is not None and (previous.reconcile_only or not previous.dispatch_started):
-            raise bots.RouteError(bots.PENDING)
-        if previous is not None and task is None:
-            task = self._start_interrupt(key, previous)
-        if task is not None:
+        if key in self._pending_orca and task is not None and not task.done():
             try:
-                # A third incoming message can cancel this waiter. The old Stop
-                # still owns the barrier until the next waiter joins it.
                 await asyncio.shield(task)
             except asyncio.CancelledError:
-                if task.cancelled() and not self._stopping:
-                    raise bots.RouteError(bots.PENDING) from None
-                raise
-            finally:
-                if task.done():
-                    self._forget_interrupt(key, task)
+                if not task.cancelled() or self._stopping:
+                    raise
+            except Exception:
+                pass  # Pending ownership below is the final barrier.
+        if key in self._pending_orca:
+            raise bots.RouteError(bots.PENDING)
 
     def _clear_pending_turn(self, key: bots.Lane, turn: WeixinTurn) -> None:
         require_current()
@@ -1503,9 +1586,21 @@ class OrcaWeixinBridge:
                             break
                     page = await self._context_journal_page(turn.native_sid, limit=60)
                     require_current()
+                    if any(
+                        row.get("dispatchState") == "rejected"
+                        and turn.operation_id in (
+                            row.get("clientMessageId"), row.get("queuedMessageId"), row.get("clientOperationId")
+                        )
+                        for row in page.get("submissions") or []
+                    ):
+                        # A manual retry has a new operation but can share the
+                        # marker. Leave rejected submissions to reconciliation.
+                        raise bots.VerificationLost()
                     record = await self._find_weixin_turn(turn, page)
                     require_current()
                     state = record.get("state")
+                    if state == "unverifiable":
+                        raise bots.VerificationLost()
                     if state == "running" and record.get("turnId") and not turn.stop_accepted:
                         if turn.cancel_params is None:
                             turn.cancel_params = _native_mutation(
@@ -1550,17 +1645,6 @@ class OrcaWeixinBridge:
                     if not queued and turn.cancel_params is None and state in TERMINAL_TURN_STATES:
                         break
 
-                    rejected = any(
-                        (
-                            row.get("clientMessageId") == turn.operation_id
-                            or row.get("queuedMessageId") == turn.operation_id
-                        )
-                        and row.get("dispatchState") == "rejected"
-                        and not row.get("keptAsQueuedMessageId")
-                        for row in page.get("submissions") or []
-                    )
-                    if rejected and not queued and not record:
-                        break
                     await asyncio.sleep(INTERRUPT_POLL_SECONDS)
                 self._clear_pending_turn(key, turn)
         except bots.VerificationLost:

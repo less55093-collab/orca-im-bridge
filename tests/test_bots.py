@@ -126,6 +126,10 @@ class BotTests(unittest.IsolatedAsyncioTestCase):
                 st = patch.object(module, key, value)
                 st.start()
                 self.addCleanup(st.stop)
+            if module is wx:
+                media = patch.object(wx, "MEDIA_DEBOUNCE_SECONDS", 0.01)
+                media.start()
+                self.addCleanup(media.stop)
             self.apps.append(self.app(module, cfg))
 
     def app(self, module, cfg):

@@ -329,26 +329,30 @@ class AsyncTests(Fixture, unittest.IsolatedAsyncioTestCase):
             await asyncio.wait_for(asyncio.gather(*self.bot._turn_tasks), 1)
             self.bot.qq.send_text.assert_awaited_once()
 
-    async def test_pre_dispatch_merge(self):
+    async def test_pre_dispatch_message_order(self):
         for module, app, peer in [(qq, self.bot, PEER), (wx, self.app, "owner")]:
             entered = asyncio.Event()
+            release = asyncio.Event()
             completed = asyncio.Event()
             result = []
 
             async def run(peer, batch, turn):
                 if not entered.is_set():
                     entered.set()
-                    await asyncio.Event().wait()
-                result.extend(x.text for x in batch)
-                completed.set()
+                    await release.wait()
+                result.append([x.text for x in batch])
+                if result[-1][-1] == "next":
+                    completed.set()
 
             app._execute_turn_batch = run
             with patch.object(module, "TURN_DEBOUNCE_SECONDS", 0.01):
                 await app._enqueue_turn(qqbot.InboundQQMessage(peer, "1", "first", (), ()))
                 await asyncio.wait_for(entered.wait(), 2)
                 await app._enqueue_turn(qqbot.InboundQQMessage(peer, "2", "next", (), ()))
+                if module is wx:
+                    release.set()
                 await asyncio.wait_for(completed.wait(), 2)
-            self.assertEqual(result, ["first", "next"])
+            self.assertEqual(result, [["first"], ["next"]] if module is wx else [["first", "next"]])
 
     async def test_repeat_and_media_order(self):
         received = []

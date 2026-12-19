@@ -204,6 +204,8 @@ class RoutingTests(unittest.IsolatedAsyncioTestCase):
                 await self.send(app, "old", wait=False)
                 await asyncio.wait_for(entered.wait(), 1)
                 r.on_send = None
+                if hasattr(app, "wx"):
+                    await self.send(app, "/stop")
                 await self.send(app, "replacement")
                 op = "agentSession.queuedMessageDelete" if queued else "agentSession.cancel"
                 self.assertEqual(
