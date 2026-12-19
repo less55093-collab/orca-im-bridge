@@ -35,6 +35,7 @@ from ..orca import (
     native_call,
     run_process,
 )
+from . import retry
 from .ilink import (
     ILINK_BASE_URL,
     QUOTE_HEADER,
@@ -112,6 +113,8 @@ class WeixinTurn:
     cancel_params: Optional[Dict[str, Any]] = None
     stop_accepted: bool = False
     peer_id: str = ""
+    retry_binding: str = ""
+    retry_delivery: bool = False
 
 
 def resolve_model_spec(raw: str) -> Optional[ModelSpec]:
@@ -161,6 +164,17 @@ class SessionStore(bots.BotSessions):
 
     def __init__(self, path: Path, config=None):
         super().__init__(path, read_json(path), config or SETTINGS)
+
+    @staticmethod
+    def receipt(turn):
+        row = bots.BotSessions.receipt(turn)
+        if turn.retry_binding:
+            row["retry_binding"] = turn.retry_binding
+        return row
+
+    @staticmethod
+    def resume_options(row):
+        return {"retry_binding": row.get("retry_binding", "")}
 
     def save(self) -> None:
         atomic_json_write(self.path, self.data)
@@ -939,8 +953,12 @@ class OrcaWeixinBridge:
 
         text = "\n\n".join(part for part in (cleaned, "\n".join(attachment_errors)) if part)
         if text and (turn is None or not turn.superseded):
-            await deliver(item_key, self.wx.send_text, peer_id, text)
+            ids = await deliver(item_key, self.wx.send_text, peer_id, text)
             require_current()
+            if turn and turn.retry_delivery and (
+                not isinstance(ids, list) or not ids or not all(isinstance(i, str) and i.strip() for i in ids)
+            ):
+                raise RuntimeError("微信重试回复没有发送回执")
         if item_key is not None:
             self._attachment_delivery.pop(item_key, None)
         return turn is None or not turn.superseded
@@ -1081,6 +1099,10 @@ class OrcaWeixinBridge:
                     "body": {"kind": "message", "role": "user", "blocks": [{"type": "text", "text": text}]},
                 },
             )
+            if turn.bot:
+                turn.retry_binding = retry.binding(
+                    self.account_id, peer_id, session_id, spec.key, page.get("epoch"), text
+                )
             async with bots.submitting(
                 self, key, turn, params, run_orca_native_json, self.wx.send_text, "weixin-native-send"
             ):
@@ -1364,6 +1386,104 @@ class OrcaWeixinBridge:
                 return record
         return {}
 
+    async def _settle_start_failure(self, turn, page, *, action, sent_ids=None):
+        """Consume a desktop retry without resubmitting, stopping, or guessing by marker."""
+        if sent_ids is None:
+            page = await retry.history(turn, page, self._context_journal_page)
+            require_current()
+            if page is None:
+                return False
+        if not retry.start_failed(page, turn.operation_id):
+            return None
+        proof = retry.verify(page, turn, _wx_marker)
+        if proof is None:
+            return False
+        if not turn.retry_binding:
+            # Before this feature there was no account-bound authorization
+            # for a late reply. Only retire terminal receipts, never send.
+            return not proof.draft
+
+        peer, sid = turn.peer_id, turn.store_sid
+        state = self.store.peer(peer)
+        model = state["active_model"]
+        if (
+            not turn.bot or turn.superseded or state["sessions"].get(model) != sid
+            or self.wx.account_id != self.account_id or not self.wx._is_dm_allowed(peer)
+            or turn.retry_binding != retry.binding(
+                self.account_id, peer, sid, model, page.get("epoch"), proof.prompt
+            )
+        ):
+            return False
+        require_current()
+        if proof.draft:
+            if action != "incoming" or turn.reconcile_only:
+                return False
+            # A fresh input may retire the exact unchanged self-owned draft.
+            # The fenced queue delete cannot cancel an already running retry.
+            params = _native_mutation(
+                "agentSession.queuedMessageDelete", turn.native_sid, page.get("fence"),
+                {"messageId": turn.operation_id},
+            )
+            result = await run_orca_native_json("agentSession.queuedMessageDelete", params)
+            require_current()
+            value = result.get("value") or {}
+            return (
+                result.get("ok") is True and value.get("messageId") == turn.operation_id
+                and (value.get("deleted") is True or value.get("disposition") == "withdrawn")
+            )
+        if not proof.replies:
+            return True
+        # Switching Bot or verifying a dormant receipt must not publish a reply.
+        if action not in ("watch", "incoming"):
+            return False
+        created, _, _ = turn.operation_id.partition("-")
+        if not created.isdecimal() or not 0 <= time.time() - int(created) / 1000 <= TURN_TIMEOUT_SECONDS:
+            logger.warning("Expired Weixin desktop retry, leaving reply in Orca")
+            return True
+        if page.get("actionablePromptIds"):
+            return False
+
+        # Read shortened items before claiming. Any failure before the claim
+        # is safe to retry. Never let an alias substitute a different scope.
+        ready = []
+        for item in proof.replies:
+            if item.get("shortened"):
+                full = await self._journal_item(turn.native_sid, item["itemId"])
+                require_current()
+                if (
+                    full.get("itemId") != item["itemId"] or full.get("shortened")
+                    or full.get("turnScope") != item.get("turnScope") or not _is_assistant_item(full)
+                ):
+                    return False
+                item = full
+            ready.append(item)
+
+        # A timeout after sending may mean WeChat already accepted the text.
+        # Claim once before any network write, even across process crashes.
+        # This is deliberately separate from confirmed delivery item IDs.
+        claims = state.setdefault("weixin_retry_claims", {})
+        if claims.get(sid) == turn.operation_id:
+            return True
+        claims[sid] = turn.operation_id
+        try:
+            self.store.save()
+        except BaseException:
+            del claims[sid]
+            raise
+        turn.retry_delivery = True
+        try:
+            await self._deliver_items(
+                peer, sid, state, ready, native_sid=turn.native_sid, turn=turn, sent_ids=sent_ids
+            )
+            require_current()
+        except bots.VerificationLost:
+            raise
+        except Exception as exc:
+            logger.warning("Weixin desktop retry delivery unconfirmed (%s), check Orca", type(exc).__name__)
+        finally:
+            turn.retry_delivery = False
+        return True
+
     async def _pending_record(self, turn, page):
         return await self._find_weixin_turn(turn, page)
 
@@ -1459,7 +1579,10 @@ class OrcaWeixinBridge:
                         require_current()
                         page = await self._context_journal_page(turn.native_sid, limit=60)
                         require_current()
-                        record = await self._find_weixin_turn(turn, page)
+                        # A fast desktop retry can be visible already. Never
+                        # adopt it as the original merely by matching text.
+                        failed_start = retry.start_failed(page, turn.operation_id)
+                        record = {} if failed_start else await self._find_weixin_turn(turn, page)
                         require_current()
                     except bots.VerificationLost:
                         raise
@@ -1473,6 +1596,10 @@ class OrcaWeixinBridge:
                     state = record.get("state")
                     if turn.superseded:
                         return "superseded", []
+                    if failed_start:
+                        if await self._settle_start_failure(turn, page, action="watch", sent_ids=delivered_ids):
+                            return "success", delivered_ids
+                        raise RuntimeError("Orca 未能启动本轮，请在 Orca 查看会话。")
                     peer = self.store.peer(turn.peer_id) if turn.peer_id else None
                     if peer is not None and turn.turn_item_id:
                         scoped = [

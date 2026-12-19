@@ -490,6 +490,10 @@ class BotSessions:
             "marker": turn.marker,
         }
 
+    @staticmethod
+    def resume_options(row):
+        return {}
+
     def journal_send(self, turn):
         # Write before spawning the RPC. A lost receipt or process exit leaves
         # only opaque identifiers, never the question or attachment paths.
@@ -1533,14 +1537,14 @@ class BotMenu:
                     if (
                         not pending.dispatch or not pending.dispatch.done()
                         or (task and not task.done())
-                        or not await self.settled(pending)
+                        or not await self.settled(pending, action="watch")
                     ):
                         yield None
                         return
                     app._clear_pending_turn(key, pending)
                     if task:
                         app._forget_interrupt(key, task)
-                if not await self.recovered(peer, current.get(), sid):
+                if not await self.recovered(peer, current.get(), sid, action="watch"):
                     yield None
                     return
                 with self.observing(peer, sid, native):
@@ -1602,7 +1606,7 @@ class BotMenu:
         if current.get() and sid:
             choice = next((pin[3] for pin in pins if len(pin) == 4 and pin[3]), None)
             native = await self.check_active(peer, spec, sid, choice=choice, allow_closed=not pins)
-            if not await self.recovered(peer, current.get(), sid):
+            if not await self.recovered(peer, current.get(), sid, action="incoming"):
                 raise RouteError(PENDING)
             if native:
                 return sid, spec, native
@@ -1653,13 +1657,19 @@ class BotMenu:
             raise RouteError(UNAVAILABLE)
         guard()
 
-    async def settled(self, turn):
+    async def settled(self, turn, *, action="observe", retry_only=False):
         if not turn.bot:
             return False
         await self.check_turn(turn)
         with operation(self.bridge, turn, live=turn.dispatch is not None):
+            recovery = getattr(self.bridge, "_settle_start_failure", None)
             page = await self.bridge._context_journal_page(turn.native_sid, limit=60)
             require_current()
+            if recovery:
+                result = await recovery(turn, page, action=action)
+                require_current()
+                if result is not None or retry_only:
+                    return result
             queue = page.get("queuedMessages")
             if not isinstance(queue, list) or any(
                 not isinstance(row, dict) or not row.get("messageId") or row["messageId"] == turn.operation_id
@@ -1670,8 +1680,11 @@ class BotMenu:
             require_current()
             return _submission_settled(turn, page, record)
 
-    async def recovered(self, peer, bot, sid=None):
-        """Reconcile interrupted processes by observation only, never Stop or replay."""
+    async def recovered(self, peer, bot, sid=None, *, action="observe"):
+        """Reconcile receipts without stopping a task or resubmitting a prompt.
+
+        Only a new phone input may retire its own verified failed startup draft.
+        """
         if peer not in self.store.data["peers"]:
             return True
         state = self.store.peer(peer)
@@ -1687,9 +1700,20 @@ class BotMenu:
                     if not live.dispatch or not live.dispatch.done():
                         return False
                     with use(bot):
-                        if not await self.settled(live):
+                        if not await self.settled(live, action=action):
                             return False
                         self.bridge._clear_pending_turn(key, live)
+                elif action == "incoming" and hasattr(self.bridge, "_settle_start_failure"):
+                    # A failed startup may have been retried in Orca since the
+                    # phone foreground waiter exited. Do not stop that retry.
+                    task = self.bridge._interrupt_tasks.get(key)
+                    if live.dispatch and live.dispatch.done() and (not task or task.done()):
+                        with use(bot):
+                            result = await self.settled(live, action=action, retry_only=True)
+                            if result is False:
+                                return False
+                            if result:
+                                self.bridge._clear_pending_turn(key, live)
                 # Healthy turns retain the normal interrupt/receipt barrier.
                 continue
             turn = self.bridge.turn_type(
@@ -1699,9 +1723,10 @@ class BotMenu:
                 native_sid=row["native_sid"],
                 operation_id=row["operation_id"],
                 marker=row["marker"],
+                **self.store.resume_options(row),
             )
             with use(bot):
-                if not await self.settled(turn):
+                if not await self.settled(turn, action=action):
                     return False
             self.store.forget_send(turn)
         return True
