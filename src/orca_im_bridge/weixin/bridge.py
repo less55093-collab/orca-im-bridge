@@ -102,6 +102,7 @@ class _QueuedBatch:
     events: List[InboundWeixinMessage]
     ready_at: float
     limit: float
+    queued_behind: bool = False
     task: asyncio.Task[None] | None = dataclasses.field(default=None, repr=False)
 
     @property
@@ -129,6 +130,7 @@ class WeixinTurn:
     peer_id: str = ""
     retry_binding: str = ""
     retry_delivery: bool = False
+    queued_behind: bool = False
 
 
 def resolve_model_spec(raw: str) -> Optional[ModelSpec]:
@@ -917,7 +919,10 @@ class OrcaWeixinBridge:
             # A caption must not shorten the media window. Bound continuous bursts.
             tail.ready_at = min(tail.limit, max(tail.ready_at, now + delay))
             return
-        queue.append(_QueuedBatch([event], now + delay, now + MAX_BATCH_SECONDS))
+        queue.append(_QueuedBatch(
+            [event], now + delay, now + MAX_BATCH_SECONDS,
+            queued_behind=bool(queue) or peer_id in self._foreground,
+        ))
         if len(queue) == 1:
             self._start_batch(peer_id, queue[0])
 
@@ -940,7 +945,7 @@ class OrcaWeixinBridge:
                 self._start_batch(peer_id, queue[0])
             else:
                 del self._debounce_batches[peer_id]
-            turn = WeixinTurn(peer_id=peer_id, batch=batch.events)
+            turn = WeixinTurn(peer_id=peer_id, batch=batch.events, queued_behind=batch.queued_behind)
             self._foreground[peer_id] = (turn, asyncio.current_task())
             try:
                 await self._execute_turn_batch(peer_id, batch.events, turn)
@@ -1490,7 +1495,7 @@ class OrcaWeixinBridge:
         state = self.store.peer(peer)
         model = state["active_model"]
         if (
-            not turn.bot or turn.superseded or state["sessions"].get(model) != sid
+            not turn.bot or state["sessions"].get(model) != sid
             or self.wx.account_id != self.account_id or not self.wx._is_dm_allowed(peer)
             or turn.retry_binding != retry.binding(
                 self.account_id, peer, sid, model, page.get("epoch"), proof.prompt
@@ -1499,7 +1504,12 @@ class OrcaWeixinBridge:
             return False
         require_current()
         if proof.draft:
-            if action != "incoming" or turn.reconcile_only:
+            if action not in ("incoming", "stop") or turn.reconcile_only:
+                return False
+            # A batch already waiting when the provider failed is not a
+            # decision to discard the returned draft.
+            current = self._foreground.get(peer)
+            if action == "incoming" and current and current[0].queued_behind:
                 return False
             # A fresh input may retire the exact unchanged self-owned draft.
             # The fenced queue delete cannot cancel an already running retry.
@@ -1514,7 +1524,7 @@ class OrcaWeixinBridge:
                 result.get("ok") is True and value.get("messageId") == turn.operation_id
                 and (value.get("deleted") is True or value.get("disposition") == "withdrawn")
             )
-        if not proof.replies:
+        if not proof.replies or turn.superseded or action == "stop":
             return True
         # Switching Bot or verifying a dormant receipt must not publish a reply.
         if action not in ("watch", "incoming"):
@@ -1586,7 +1596,17 @@ class OrcaWeixinBridge:
                             break
                     page = await self._context_journal_page(turn.native_sid, limit=60)
                     require_current()
-                    if any(
+                    # A desktop retry can consume the old queue ID while the
+                    # original rejection has scrolled off the current page.
+                    page = await retry.history(turn, page, self._context_journal_page)
+                    require_current()
+                    if page is None:
+                        raise RuntimeError("无法核实原始提交。")
+                    if retry.start_failed(page, turn.operation_id):
+                        if await self._settle_start_failure(turn, page, action="stop"):
+                            break
+                        raise RuntimeError("桌面重试尚未结束，未取消该任务。")
+                    if retry.has_successor(page, turn.operation_id) or any(
                         row.get("dispatchState") == "rejected"
                         and turn.operation_id in (
                             row.get("clientMessageId"), row.get("queuedMessageId"), row.get("clientOperationId")
@@ -1595,7 +1615,7 @@ class OrcaWeixinBridge:
                     ):
                         # A manual retry has a new operation but can share the
                         # marker. Leave rejected submissions to reconciliation.
-                        raise bots.VerificationLost()
+                        raise RuntimeError("原始提交与当前任务不一致。")
                     record = await self._find_weixin_turn(turn, page)
                     require_current()
                     state = record.get("state")
@@ -1665,7 +1685,18 @@ class OrcaWeixinBridge:
                         require_current()
                         # A fast desktop retry can be visible already. Never
                         # adopt it as the original merely by matching text.
+                        if not turn.turn_item_id and turn.operation_id and (
+                            retry.has_successor(page, turn.operation_id)
+                            or any(_wx_marker(_journal_text(i, "user")) == turn.marker
+                                   for i in page.get("items") or [])
+                        ):
+                            page = await retry.history(turn, page, self._context_journal_page)
+                            require_current()
+                            if page is None:
+                                raise RuntimeError("无法核实原始提交。")
                         failed_start = retry.start_failed(page, turn.operation_id)
+                        if not failed_start and retry.has_successor(page, turn.operation_id):
+                            raise RuntimeError("无法核实重试记录。")
                         record = {} if failed_start else await self._find_weixin_turn(turn, page)
                         require_current()
                     except bots.VerificationLost:

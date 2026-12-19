@@ -15,6 +15,14 @@ def binding(account, peer, sid, model_key, epoch, prompt):
     return hashlib.sha256(json.dumps(fields, ensure_ascii=False).encode()).hexdigest()
 
 
+def has_successor(page, op):
+    return bool(op) and any(
+        isinstance(row, dict) and row.get("queuedMessageId") == op
+        and row.get("clientMessageId") != op
+        for row in page.get("submissions") or []
+    )
+
+
 def start_failed(page, op):
     return any(
         isinstance(row, dict) and row.get("clientMessageId") == op

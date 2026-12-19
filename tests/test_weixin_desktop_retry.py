@@ -29,7 +29,7 @@ class DesktopRetryTests(unittest.IsolatedAsyncioTestCase):
         operations.OperationTests.setUp(self)
         self.bridge = self.apps[0]
 
-    async def reject(self, *, immediate=False):
+    async def reject(self, *, immediate=False, waiting=False):
         app = self.bridge
         self.pane = await self.seed(app)
         app.sender.send_text.reset_mock()
@@ -49,13 +49,15 @@ class DesktopRetryTests(unittest.IsolatedAsyncioTestCase):
                 "messageId": op, "returnedRejection": {"kind": "startFailed"},
                 "body": copy.deepcopy(original["body"]),
             }]
+            if waiting:
+                await self.send(app, "queued-before-failure", wait=False)
             if immediate:
                 self.accept_retry()
 
         with patch.object(self.runtime, "on_send", fail):
             await self.send(app, "synthetic-private-input")
         if not immediate:
-            self.assertIn("失败", app.sender.send_text.await_args.args[1])
+            self.assertIn("失败", str(app.sender.send_text.await_args_list))
             self.assertIn(self.op, str(self.disk(app)["pending_operations"]))
             self.assertNotIn("synthetic-private-input", str(self.disk(app)))
             app.sender.send_text.reset_mock()
@@ -96,6 +98,48 @@ class DesktopRetryTests(unittest.IsolatedAsyncioTestCase):
         self.assertIsNotNone(await self.watch(fresh))
         fresh.sender.send_text.assert_not_awaited()
         self.assertFalse(self.writes())
+
+    async def test_prequeued_input_does_not_delete_returned_draft(self):
+        await self.reject(waiting=True)
+        self.assertTrue(self.page["queuedMessages"])
+        self.assertTrue(self.disk(self.bridge)["pending_operations"])
+        self.accept_retry()
+        self.assertIsNotNone(await self.watch(self.bridge))
+        self.assertTrue(self.delivered(self.bridge))
+
+    async def test_stop_failed_draft_allows_next_input(self):
+        await self.reject()
+        self.assertIn("已结束", await self.send(self.bridge, "/stop"))
+        self.assertEqual([op for _, op, _ in self.writes()], ["agentSession.queuedMessageDelete"])
+        self.assertFalse(self.disk(self.bridge)["pending_operations"])
+        self.assertEqual(await self.send(self.bridge, "fresh"), "answer")
+
+    async def test_stop_never_touches_desktop_retry_across_pages(self):
+        await self.reject()
+        active = self.accept_retry(state="running", outcome=None)
+        p = self.page
+        p.update(liveCursor={"epoch": "test-epoch", "sequence": 100})
+        self.runtime.old_pages[self.pane] = dict(
+            p, items=p["items"][:-3], submissions=p["submissions"][:1], hasOlder=False
+        )
+        p.update(items=p["items"][-3:], submissions=p["submissions"][1:],
+                 hasOlder=True, window={"nextCursor": {"before": 8}})
+        self.assertIn("无法确认", await self.send(self.bridge, "/stop"))
+        self.assertFalse(self.writes())
+        self.assertEqual(active["state"], "running")
+        active.update(state="completed", outcome="success")
+        self.assertIsNotNone(await self.watch(self.bridge))
+        self.assertFalse(self.disk(self.bridge)["pending_operations"])
+
+    async def test_superseded_retry_can_retire_without_resending(self):
+        await self.reject()
+        turn, = self.bridge._pending_orca.values()
+        turn.superseded = turn.reconcile_only = True
+        self.accept_retry()
+        self.assertIsNotNone(await self.watch(self.bridge))
+        self.assertFalse(self.disk(self.bridge)["pending_operations"])
+        self.assertFalse(self.writes())
+        self.bridge.sender.send_text.assert_not_awaited()
 
     async def test_live_verified_desktop_success_once(self):
         await self.successful()
