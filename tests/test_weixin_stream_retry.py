@@ -50,6 +50,7 @@ class StreamRetryTests(unittest.IsolatedAsyncioTestCase):
         self.peer()
         self.path = Path(self.temp.name).resolve() / LOG
         self.log(START, ORIGINAL, FAILURE, RESUME)
+        self.real_log_dir = stream_retry._log_dir
         logs = patch.object(stream_retry, "_log_dir", return_value=self.path.parent)
         self.lookup = logs.start()
         self.addCleanup(logs.stop)
@@ -194,3 +195,77 @@ class StreamRetryTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(skipped, {"draft"})
         self.path.unlink()
         self.assertEqual(await pick(SESSION, page=page, skipped=skipped), [(TURN, [self.answer])])
+
+    async def test_slow_log_flush_holds_until_verified_and_preserves_without_evidence(self):
+        self.log(START, ORIGINAL, FAILURE)
+        window = self.rows[:2]
+        with patch.object(stream_retry.time, "time", return_value=BASE / 1000 + 30):
+            live = await self.bridge._stream_segments(
+                SESSION, TURN, window, [self.draft], running=True, turn=self.turn
+            )
+            self.assertFalse(live)
+            self.assertFalse(self.turn.interrupted_drafts)
+            keep = await self.bridge._stream_segments(SESSION, TURN, self.rows, [self.draft, self.answer])
+            self.assertEqual(keep, [self.draft, self.answer])
+        self.log(START, ORIGINAL, FAILURE, RESUME)
+        self.assertEqual(await self.run_turn(self.rows), ["answer"])
+
+    async def test_log_rotation_after_positive_confirmation(self):
+        live = await self.bridge._stream_segments(
+            SESSION, TURN, self.rows[:2], [self.draft], running=True, turn=self.turn
+        )
+        self.assertFalse(live)
+        self.path.unlink()
+        self.assertEqual(await self.run_turn(self.rows), ["answer"])
+
+    async def test_cached_detection_cannot_skip_after_the_boundary_is_removed(self):
+        self.turn.interrupted_drafts.add("draft")
+        self.assertEqual(await self.run_turn([self.draft, note(4), self.answer]), ["draft", "answer"])
+
+    async def test_permissions_error_or_malformed_log_leaves_normal_delivery(self):
+        self.lookup.side_effect = PermissionError()
+        keep = await self.bridge._stream_segments(SESSION, TURN, self.rows, [self.draft, self.answer])
+        self.assertEqual(keep, [self.draft, self.answer])
+        self.lookup.side_effect = None
+        self.log(START, ORIGINAL, FAILURE.replace("0210", "0231"), RESUME)
+        self.assertEqual(await self.run_turn(self.rows), ["draft", "answer"])
+
+    async def test_retryable_shortened_lookup_never_sends_the_draft(self):
+        full = dict(self.answer)
+        self.answer["shortened"] = True
+        self.bridge._journal_item = AsyncMock(side_effect=[OSError("temporary"), full, full])
+        self.assertEqual(await self.run_turn(self.rows), ["answer"])
+
+    async def test_same_turn_later_ordinary_boundary_still_streams(self):
+        rows = self.rows + [split(7, 41000), reply("conclusion", 8, "最后一步。", 43000)]
+        self.assertEqual(await self.run_turn(rows[:2], rows[:5], rows), ["answer", "conclusion"])
+
+    async def test_route_invalidated_during_log_read_prevents_delivery(self):
+        from orca_im_bridge.delivery import guarded
+        valid = True
+
+        def authorize():
+            if not valid:
+                raise bridge.bots.VerificationLost()
+
+        def invalidate(*args):
+            nonlocal valid
+            valid = False
+            return {"draft"}, set()
+
+        with patch.object(stream_retry, "_confirmed", side_effect=invalidate), guarded(authorize):
+            with self.assertRaises(bridge.bots.VerificationLost):
+                await self.run_turn(self.rows)
+        self.assertFalse(self.bridge.wx.texts)
+
+    async def test_log_location_is_scoped_to_hashed_native_session(self):
+        import hashlib
+        self.lookup.side_effect = None
+        folder = hashlib.sha256(SESSION.encode()).hexdigest()[:32]
+        # Patch the home directory rather than probing a real account.
+        with patch("sys.platform", "darwin"), patch.object(Path, "home", return_value=self.path.parent):
+            path = self.real_log_dir
+            expected = self.path.parent / "Library/Application Support/orca/agy-sessions" / folder / "log"
+            self.assertEqual(path(SESSION), expected)
+        with patch("sys.platform", "win32"), patch.dict(os.environ, APPDATA=str(self.path.parent)):
+            self.assertEqual(path(SESSION), self.path.parent / "orca/agy-sessions" / folder / "log")

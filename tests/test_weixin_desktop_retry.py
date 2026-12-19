@@ -163,6 +163,28 @@ class DesktopRetryTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(self.delivered(app))
         self.assertFalse(self.writes())
 
+    async def test_desktop_retry_with_stream_restart_keeps_only_verified_answer(self):
+        await self.reject()
+        self.accept_retry()
+        page = self.page
+        record = page["items"][-2]
+        scope = f"legacy:antigravity:{self.pane}:turn-lifecycle%3Ap%3A11111111-1111-1111-1111-111111111111%3Aprompt"
+        record["itemId"] = page["latestTurn"]["itemId"] = scope
+        self.item.update(turnScope={"turnItemId": scope}, sequence=6, observedAt=4000)
+        partial = message("partial", "assistant", "partial text", scope=scope)
+        partial.update(sequence=3, observedAt=1000)
+        boundary = {
+            "itemId": "split", "turnScope": {"turnItemId": scope}, "sequence": 4, "observedAt": 3000,
+            "body": {"kind": "status", "providerFrame": {"kind": "reply-boundary"}},
+        }
+        page["items"][-1:-1] = [partial, boundary]
+        with patch.object(wx.stream_retry, "_confirmed", return_value=({"partial"}, set())) as proof:
+            self.assertIsNotNone(await self.watch(self.bridge))
+            proof.assert_called_once()
+        self.bridge.sender.send_text.assert_awaited_once_with(PEER, "verified-answer")
+        self.assertTrue(self.delivered(self.bridge))
+        self.assertFalse(self.writes())
+
     async def test_fast_desktop_retry_before_foreground_poll(self):
         await self.reject(immediate=True)
         app = self.bridge

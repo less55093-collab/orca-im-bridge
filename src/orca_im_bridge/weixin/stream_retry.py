@@ -12,6 +12,7 @@ import os
 import re
 import stat
 import sys
+import time
 from datetime import datetime
 from pathlib import Path
 from urllib.parse import unquote
@@ -73,12 +74,16 @@ def _events(data, year, month, conversation):
             if worker in failures:
                 yield streams[worker], failures.pop(worker), at
             streams[worker] = at
+    # A just-started retry can be visible in Orca before its log line
+    # has flushed. This warrants a short hold, never permanent suppression.
+    for worker, failure in failures.items():
+        yield streams[worker], failure, None
 
 
 def _confirmed(sid, conversation, candidates):
     directory = _log_dir(sid)
     if not directory:
-        return set()
+        return set(), set()
     latest = max(boundary for _, boundary in candidates.values())
     cutoff = datetime.fromtimestamp(latest / 1000 + 1).strftime("%Y%m%d_%H%M%S")
     # Only inspect the two nearest local server logs, never scan older
@@ -87,12 +92,13 @@ def _confirmed(sid, conversation, candidates):
         (p for p in directory.iterdir() if (m := _LOG_NAME.fullmatch(p.name)) and m[1] <= cutoff),
         reverse=True,
     )
-    found = set()
+    found, waiting = set(), set()
+    now = time.time() * 1000
     for path in paths[:2]:
         meta = path.lstat()
         if not stat.S_ISREG(meta.st_mode) or path.resolve() != path:
             continue
-        if meta.st_mtime * 1000 + 1500 < min(b for _, b in candidates.values()):
+        if meta.st_mtime * 1000 < min(d for d, _ in candidates.values()):
             continue
         with path.open("rb") as f:
             if meta.st_size > _MAX_BYTES:
@@ -103,25 +109,30 @@ def _confirmed(sid, conversation, candidates):
             for item_id, (draft, boundary) in candidates.items():
                 # A failure starting a *later* request must not erase a
                 # valid progress report produced by an earlier response.
-                if start <= draft <= failure < resume and 0 <= boundary - resume <= 1500:
+                if not start <= draft <= failure < boundary:
+                    continue
+                if resume is None:
+                    if 0 <= now - boundary <= 3000:
+                        waiting.add(item_id)
+                elif failure < resume and 0 <= boundary - resume <= 1500:
                     found.add(item_id)
-    return found
+    return found, waiting
 
 
-async def interrupted(sid, turn_id, rows, selected, known):
+async def interrupted(sid, turn_id, rows, selected, known, *, running):
     """Return only the adjacent assistant IDs verified as broken streams."""
     if not selected or not turn_id.startswith(f"legacy:antigravity:{sid}:"):
         return set()
     match = re.search(r":turn-lifecycle:p:([0-9a-fA-F-]{36}):", unquote(turn_id))
     if not match:
         return set()
-    candidates = {}
+    candidates, confirmed, waiting = {}, set(), set()
     selected_ids = {item["itemId"] for item in selected if item.get("itemId")}
     for draft, boundary in zip(rows, rows[1:]):
         item_id = draft.get("itemId")
         body = boundary.get("body") or {}
         if (
-            item_id not in selected_ids or item_id in known or not _is_assistant_item(draft)
+            item_id not in selected_ids or not _is_assistant_item(draft)
             or body.get("kind") != "status" or (body.get("providerFrame") or {}).get("kind") != "reply-boundary"
             or (draft.get("turnScope") or {}).get("turnItemId") != turn_id
             or (boundary.get("turnScope") or {}).get("turnItemId") != turn_id
@@ -129,11 +140,16 @@ async def interrupted(sid, turn_id, rows, selected, known):
             continue
         first, last = draft.get("observedAt"), boundary.get("observedAt")
         if isinstance(first, (int, float)) and isinstance(last, (int, float)) and 0 < first < last:
-            candidates[item_id] = (first, last)
+            if item_id in known:
+                confirmed.add(item_id)
+            else:
+                candidates[item_id] = (first, last)
     if candidates:
         try:
-            known.update(await asyncio.to_thread(_confirmed, sid, match[1].encode(), candidates))
+            found, waiting = await asyncio.to_thread(_confirmed, sid, match[1].encode(), candidates)
+            known.update(found)
+            confirmed.update(found)
         except (OSError, RuntimeError, ValueError, OverflowError):
             # Logging may be disabled, inaccessible or rotated.
             pass
-    return selected_ids & known
+    return confirmed | waiting if running else confirmed

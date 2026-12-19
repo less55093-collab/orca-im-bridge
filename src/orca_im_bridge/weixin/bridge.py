@@ -1432,7 +1432,7 @@ class OrcaWeixinBridge:
             key=lambda i: int(i.get("sequence") or 0),
         )
         known = turn.interrupted_drafts if turn is not None else set()
-        drafts = await stream_retry.interrupted(native_sid, turn_id, scoped, selected, known)
+        drafts = await stream_retry.interrupted(native_sid, turn_id, scoped, selected, known, running=running)
         require_current()
         if not drafts:
             return selected
@@ -1829,19 +1829,23 @@ class OrcaWeixinBridge:
                                 else []
                             )
                         )
-                        stable = await self._stream_segments(
-                            turn.native_sid, turn.turn_item_id, scoped, stable,
-                            running=not terminal, turn=turn,
-                        )
+                        sent = set(delivered_ids)
+                        stable = [item for item in stable if item.get("itemId") not in sent]
+                        filtered = None
                         attempt_error = None
                         for attempt in range(3):
                             try:
                                 require_current()
+                                if filtered is None:
+                                    filtered = await self._stream_segments(
+                                        turn.native_sid, turn.turn_item_id, scoped, stable,
+                                        running=not terminal, turn=turn,
+                                    )
                                 await self._deliver_items(
                                     turn.peer_id,
                                     turn.store_sid or turn.native_sid,
                                     peer,
-                                    stable,
+                                    filtered,
                                     native_sid=turn.native_sid,
                                     turn=turn,
                                     keep_typing=not terminal,
