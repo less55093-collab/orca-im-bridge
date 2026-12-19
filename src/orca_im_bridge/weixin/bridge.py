@@ -35,7 +35,7 @@ from ..orca import (
     native_call,
     run_process,
 )
-from . import retry
+from . import retry, stream_retry
 from .ilink import (
     ILINK_BASE_URL,
     QUOTE_HEADER,
@@ -130,6 +130,7 @@ class WeixinTurn:
     peer_id: str = ""
     retry_binding: str = ""
     retry_delivery: bool = False
+    interrupted_drafts: set[str] = dataclasses.field(default_factory=set, repr=False)
     queued_behind: bool = False
 
 
@@ -1422,6 +1423,52 @@ class OrcaWeixinBridge:
             return frame.get("kind") == "reply-boundary" or "reply-boundary" in str(status_text)
         return False
 
+    async def _stream_segments(self, native_sid, turn_id, rows, selected, *, running=False, turn=None):
+        """Keep progress live. Only hold a draft with matching provider retry evidence."""
+        if not selected or not turn_id or not turn_id.startswith("legacy:antigravity:"):
+            return selected
+        scoped = sorted(
+            (i for i in rows if (i.get("turnScope") or {}).get("turnItemId") == turn_id),
+            key=lambda i: int(i.get("sequence") or 0),
+        )
+        known = turn.interrupted_drafts if turn is not None else set()
+        drafts = await stream_retry.interrupted(native_sid, turn_id, scoped, selected, known)
+        require_current()
+        if not drafts:
+            return selected
+
+        # A confirmed stream retry starts a new attempt. Reasoning can
+        # precede its answer. A tool call or another progress step is not
+        # evidence that the old text was replaced.
+        omit = set()
+        for index, item in enumerate(scoped):
+            item_id = item.get("itemId")
+            if item_id not in drafts:
+                continue
+            following = index + 2  # after draft + reply-boundary
+            while following < len(scoped):
+                body = scoped[following].get("body") or {}
+                if body.get("kind") != "message" or body.get("role") != "reasoning":
+                    break
+                following += 1
+            if following == len(scoped) and running:
+                omit.add(item_id)
+            elif following < len(scoped) and _is_assistant_item(scoped[following]):
+                if running:
+                    omit.add(item_id)
+                    continue
+                # A failed retry, a silent answer or an attachment unique to
+                # the first attempt must not silently lose useful output.
+                replacement = await self._assistant_item_text(native_sid, scoped[following])
+                require_current()
+                if not _strip_no_reply_suffix(replacement) or _is_no_reply(replacement):
+                    continue
+                original = await self._assistant_item_text(native_sid, item)
+                require_current()
+                if set(WX_FILE_TAG_RE.findall(original)) <= set(WX_FILE_TAG_RE.findall(replacement)):
+                    omit.add(item_id)
+        return [item for item in selected if item.get("itemId") not in omit]
+
     async def _deliver_items(
         self,
         peer_id: str,
@@ -1551,6 +1598,11 @@ class OrcaWeixinBridge:
                 item = full
             ready.append(item)
 
+        retry_turn_id = (ready[0].get("turnScope") or {}).get("turnItemId")
+        ready = await self._stream_segments(
+            turn.native_sid, retry_turn_id, page["items"], ready, turn=turn
+        )
+        require_current()
         # A timeout after sending may mean WeChat already accepted the text.
         # Claim once before any network write, even across process crashes.
         # This is deliberately separate from confirmed delivery item IDs.
@@ -1721,11 +1773,12 @@ class OrcaWeixinBridge:
                         )
                     peer = self.store.peer(turn.peer_id) if turn.peer_id else None
                     if peer is not None and turn.turn_item_id:
+                        # Keep structural rows across pages to detect a stream
+                        # break even when the boundary straddles two windows.
                         scoped = [
                             item
                             for item in page.get("items") or []
                             if (item.get("turnScope") or {}).get("turnItemId") == turn.turn_item_id
-                            and _is_assistant_item(item)
                         ]
                         terminal = state == "completed" and record.get("outcome") == "success"
                         delivery_failed = False
@@ -1751,7 +1804,6 @@ class OrcaWeixinBridge:
                                     item
                                     for item in older_rows
                                     if (item.get("turnScope") or {}).get("turnItemId") == turn.turn_item_id
-                                    and _is_assistant_item(item)
                                 )
                                 found_opener = any(
                                     str(item.get("itemId") or "") in opener_ids for item in older_rows
@@ -1769,13 +1821,17 @@ class OrcaWeixinBridge:
                                 {str(row.get("itemId")): row for row in scoped if row.get("itemId")}.values()
                             )
                         stable = (
-                            scoped
+                            [item for item in scoped if _is_assistant_item(item)]
                             if terminal
                             else (
                                 self._stable_running_assistant_items(turn.native_sid, page, turn.turn_item_id)
                                 if state == "running"
                                 else []
                             )
+                        )
+                        stable = await self._stream_segments(
+                            turn.native_sid, turn.turn_item_id, scoped, stable,
+                            running=not terminal, turn=turn,
                         )
                         attempt_error = None
                         for attempt in range(3):
@@ -1847,6 +1903,7 @@ class OrcaWeixinBridge:
         *,
         page: Optional[Dict[str, Any]] = None,
         delivered_ids: Optional[set[str]] = None,
+        skipped: Optional[set[str]] = None,
     ) -> List[Tuple[str, List[Dict[str, Any]]]]:
         page = page or await self._context_journal_page(native_sid, limit=100)
         if page.get("actionablePromptIds"):
@@ -1923,7 +1980,13 @@ class OrcaWeixinBridge:
             )
             if not _journal_text(opener, "user") and not is_external_mail and not synthetic_self_opener:
                 continue
-            results.append((turn_item_id, scoped))
+            if skipped:
+                scoped = [i for i in scoped if i.get("itemId") not in skipped]
+            retained = await self._stream_segments(native_sid, turn_item_id, rows, scoped)
+            if skipped is not None:
+                skipped.update({i["itemId"] for i in scoped} - {i["itemId"] for i in retained})
+            if retained:
+                results.append((turn_item_id, retained))
         return results
 
     async def _read_async_reply(self, native_sid: str) -> str:
@@ -1964,9 +2027,18 @@ class OrcaWeixinBridge:
                         # Reuse the same page snapshot so every assistant segment
                         # from a completed external wakeup is delivered in order.
                         delivered_ids = set((pdata.get("delivered_assistant_item_ids") or {}).get(sid) or [])
+                        # External wakeups can be polled again after log rotation.
+                        # Remember discarded IDs separately from delivery receipts.
+                        previous = (pdata.get("weixin_discarded_drafts") or {}).get(sid) or []
+                        skipped = set(previous)
                         async_replies = await self._read_async_replies(
-                            native_sid, page=page, delivered_ids=delivered_ids
+                            native_sid, page=page, delivered_ids=delivered_ids | skipped, skipped=skipped
                         )
+                        require_current()
+                        if skipped.difference(previous):
+                            discarded = previous + sorted(skipped.difference(previous))
+                            pdata.setdefault("weixin_discarded_drafts", {})[sid] = discarded[-DELIVERED_ASSISTANT_ITEM_LIMIT:]
+                            self.store.save()
                         if sid in self._active_turns or self._debounce_batches.get(peer_id):
                             continue
                         for _, items in async_replies:
