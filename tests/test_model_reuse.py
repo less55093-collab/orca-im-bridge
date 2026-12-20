@@ -209,6 +209,41 @@ class ReuseTests(unittest.IsolatedAsyncioTestCase):
             self.assertNotRegex(app.store.path.read_text(), "first-private|batched-private")
             self.assertFalse(self.reads())
 
+    async def test_new_chat_without_open_pane_is_bound_not_refused(self):
+        # Orca launches a chat lazily: right after /new, agent show lists no
+        # pane yet. That must not be read as "unverifiable" and refuse /new.
+        r = self.runtime
+        for app, module in self.channels():
+            with self.subTest(channel=module.__name__):
+                await self.send(app, "/bot 工作 助手")
+                await self.send(app, "/model")
+                fresh = set()
+                cli = r.cli
+
+                async def lazy(*args, **kwargs):
+                    result = await cli(*args, **kwargs)
+                    if args[:2] == ("agent", "launch"):
+                        fresh.add(result["result"]["outcome"]["sessionId"])
+                    elif args[:2] == ("agent", "show") and args[2].split(":", 1)[1] in fresh:
+                        result["result"]["places"] = []
+                    return result
+
+                with patch.object(r, "cli", lazy):
+                    reply = await self.send(app, "/new 2")
+                self.assertNotIn("无法核实", reply)
+                self.assertNotIn("未发送", reply)
+                state = self.disk(app)
+                sid = state["sessions"][KEY]
+                self.assertIn(sid, fresh)
+                self.assertIsNone(state["model_bindings"][KEY]["model"])
+                self.assertNotIn("native_sid", state["model_bindings"][KEY])
+                self.assertFalse(state.get("model_paused"))
+                # Once Orca opens the pane, the next message goes straight through
+                # and the binding learns the real live model.
+                self.assertEqual(await self.send(app, "hello"), "answer")
+                self.assert_target("codex", "hello")
+                self.assertEqual(self.disk(app)["model_bindings"][KEY]["model"], "codex-demo")
+
     async def test_switch_back_cannot_commit_inactive_bot_with_drifted_chat(self):
         for app, module in self.channels():
             target, _ = await self.prepare(app, drift=False)

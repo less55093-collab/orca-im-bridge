@@ -1135,6 +1135,19 @@ class BotMenu:
             state.pop("model_retry", None)
             self.store.save()
 
+    @staticmethod
+    def _unopened_binding(spec, sid, evidence, bot):
+        if evidence and evidence.get("request"):
+            binding = {k: evidence[k] for k in ("sid", "request", "model", "effort") if k in evidence}
+            binding["sid"] = sid
+        else:
+            # Live model and effort stay unknown until the first real pane
+            # reports them, so an alias reported later is not a "conflict".
+            binding = {"sid": sid, "request": [spec.agent, spec.model, spec.effort], "model": None}
+        # No native_sid: the first real pane is adopted when Orca opens it.
+        binding.update(bot_id=bot.id, worktree=bot.worktree)
+        return binding
+
     async def inspect_model(self, state, spec, sid, choice=None, *, allow_closed=False, expected_pane=None):
         """No writes or success notices until this exact pane is verified."""
         bot = current.get()
@@ -1169,7 +1182,12 @@ class BotMenu:
                     return None, None
                 raise ModelConflict(MODEL_REFUSED)
             stage = "pane"
-            if not isinstance(target.get("places"), list) or len(target["places"]) != 1:
+            places = target.get("places")
+            if isinstance(places, list) and not places and expected_pane in (None, sid):
+                # A chat Orca just launched has no open pane yet. Ownership is
+                # already proven; trust the launch instead of refusing /new.
+                return sid, self._unopened_binding(spec, sid, saved or retry, bot)
+            if not isinstance(places, list) or len(places) != 1:
                 raise ValueError("Incomplete pane")
             pane = self.bridge._native_session_id(sid, target)
             for evidence in (saved, retry):
