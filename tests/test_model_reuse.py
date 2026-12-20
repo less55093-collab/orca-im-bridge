@@ -8,7 +8,7 @@ from unittest.mock import patch
 import test_model_identity as identity
 from test_qqbot import PEER
 
-from orca_im_bridge import config
+from orca_im_bridge import bots, config
 from orca_im_bridge.qq import bridge as qq
 from orca_im_bridge.weixin import bridge as wx
 from orca_im_bridge.weixin.ilink import ITEM_TEXT
@@ -274,6 +274,40 @@ class ReuseTests(unittest.IsolatedAsyncioTestCase):
                     self.assertNotIn("native_sid", binding)
                     self.assertEqual(await self.send(app, "hello"), "answer")
                     self.assertEqual(self.runtime.sent()[-1][1], self.disk(app)["sessions"][KEY])
+
+    async def test_unopened_chat_with_changed_request_is_not_reused(self):
+        for app, module in self.channels():
+            with self.subTest(channel=module.__name__):
+                await self.send(app, "/bot 工作 助手")
+                await self.send(app, "/model")
+                lazy, fresh, opened = self.lazy_panes()
+                with lazy:
+                    await self.send(app, "/new 2")
+                    binding = app.store.peer(PEER)["model_bindings"][KEY]
+                    self.assertTrue(binding["unopened"])
+                    binding["request"] = ["codex", "codex-other", None]
+                    app.store.save()
+                    self.reset_trace()
+                    self.assertNotEqual(await self.send(app, "hello"), "answer")
+                    self.assertFalse(self.runtime.sent())
+
+    async def test_first_pane_verification_does_not_abort_the_turn_in_flight(self):
+        # /status may verify the pane the first prompt just opened while that
+        # turn still waits for its reply; that upgrade must not lose the reply.
+        self.assertTrue(bots._same_binding(
+            {"sid": "s", "request": ["a", "m", None], "model": None, "unopened": True,
+             "bot_id": "b", "worktree": "w"},
+            {"sid": "s", "request": ["a", "m", None], "model": "m", "effort": "high",
+             "bot_id": "b", "worktree": "w", "native_sid": "s"},
+        ))
+        for change in ({"sid": "t"}, {"request": ["a", "x", None]}, {"bot_id": "c"}, {"unopened": True}):
+            now = dict({"sid": "s", "request": ["a", "m", None], "model": "m",
+                        "bot_id": "b", "worktree": "w"}, **change)
+            self.assertFalse(bots._same_binding(
+                {"sid": "s", "request": ["a", "m", None], "model": None, "unopened": True,
+                 "bot_id": "b", "worktree": "w"}, now,
+            ))
+        self.assertFalse(bots._same_binding({"sid": "s", "model": "m"}, {"sid": "s", "model": "n"}))
 
     async def test_paneless_chat_not_created_here_is_still_unverified(self):
         # /clear drops the recorded pane; a legacy chat has no binding at all.

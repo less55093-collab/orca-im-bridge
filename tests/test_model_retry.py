@@ -27,6 +27,7 @@ class RetryTests(unittest.IsolatedAsyncioTestCase):
     prepare = reuse.ReuseTests.prepare
     disk = reuse.ReuseTests.disk
     reads = reuse.ReuseTests.reads
+    lazy_panes = reuse.ReuseTests.lazy_panes
 
     def setUp(self):
         reuse.ReuseTests.setUp(self)
@@ -50,6 +51,52 @@ class RetryTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual((await app._dispatch_ipc("status", {}))["error"], bots.RETRY)
         self.now.return_value += 2
         self.assertTrue((await app._dispatch_ipc("status", {}))["ok"])
+
+    async def opened_new_chat(self, app):
+        await self.send(app, "/bot 工作 助手")
+        await self.send(app, "/model")
+        lazy, fresh, opened = self.lazy_panes()
+        lazy.start()
+        self.addCleanup(lazy.stop)
+        self.assertEqual(await self.send(app, "/new 2 hello"), "answer")
+        sid = self.disk(app)["sessions"][reuse.KEY]
+        self.assertIn(sid, opened)
+        self.reset_trace()
+        return lazy, sid, opened
+
+    async def test_unopened_marker_ends_when_first_pane_check_times_out(self):
+        for app, module in self.channels():
+            with self.subTest(channel=module.__name__):
+                lazy, sid, opened = await self.opened_new_chat(app)
+                with patch.object(self.runtime, "native", side_effect=TimeoutError):
+                    self.assertIn("自动复查", await self.send(app, "x"))
+                self.assertNotIn("unopened", self.disk(app)["model_bindings"][reuse.KEY])
+                # The pane disappears again: that is no longer "not opened yet".
+                opened.discard(sid)
+                self.now.return_value += 61
+                self.assertIn("自动复查", await self.send(app, "y"))
+                self.assertFalse(self.runtime.sent())
+                self.assertTrue(self.disk(app).get("model_retry"))
+                opened.add(sid)
+                self.now.return_value += 61
+                self.assertEqual(await self.send(app, "z"), "answer")
+                self.assertFalse(self.disk(app).get("model_retry"))
+                lazy.stop()
+
+    async def test_unopened_marker_cannot_lift_a_pause_from_the_first_pane(self):
+        for app, module in self.channels():
+            with self.subTest(channel=module.__name__):
+                lazy, sid, opened = await self.opened_new_chat(app)
+                self.launched[sid] = ("codex", "codex-other")
+                self.assertEqual(await self.send(app, "x"), bots.PAUSED)
+                self.assertTrue(self.disk(app)["model_paused"])
+                self.assertNotIn("unopened", self.disk(app)["model_bindings"][reuse.KEY])
+                opened.discard(sid)
+                await self.send(app, "/model")
+                await self.send(app, "/m 2 retry")
+                self.assertTrue(self.disk(app)["model_paused"])
+                self.assertFalse(self.runtime.sent())
+                lazy.stop()
 
     async def test_mixed_evidence_latches_conflict_before_incomplete_fields(self):
         for app, module in self.channels():

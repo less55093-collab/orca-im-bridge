@@ -839,6 +839,18 @@ async def owned_chat(cli, sid, *, check_missing=False, agent=None, expected_pane
     return target
 
 
+def _same_binding(seen, now):
+    """The first real pane replacing an "unopened" binding of the same chat and
+    request is its verification, not a change under an in-flight turn."""
+    if seen == now:
+        return True
+    return bool(
+        seen and now and seen.get("unopened") and not now.get("unopened")
+        and now.get("sid") == seen["sid"] and now.get("request") == seen["request"]
+        and now.get("bot_id") == seen["bot_id"] and now.get("worktree") == seen["worktree"]
+    )
+
+
 def pane_id(place):
     key = place.get("paneKey") if isinstance(place, dict) else None
     match = re.fullmatch(r"structured-agent-session-(.+):[0-9a-f-]{36}", key) if isinstance(key, str) else None
@@ -1071,7 +1083,7 @@ class BotMenu:
                 or state.get("model_paused")
                 or state.get("model_retry")
                 or state["sessions"].get(model) != sid
-                or state.get("model_bindings", {}).get(model) != binding
+                or not _same_binding(binding, state.get("model_bindings", {}).get(model))
                 or (binding and binding.get("native_sid", native) != native)
             ):
                 raise VerificationLost()
@@ -1112,6 +1124,8 @@ class BotMenu:
         self.revision[peer] += 1
         # Persist the recovery boundary, never a wall-clock deadline or a
         # message. After restart the first probe may run immediately.
+        if error.pane:
+            state.get("model_bindings", {}).get(spec.key, {}).pop("unopened", None)
         retry = state.get("model_retry")
         if not retry:
             retry = state["model_retry"] = {"key": spec.key, "sid": sid}
@@ -1133,6 +1147,8 @@ class BotMenu:
             self._isolate(peer, state)
             state["model_paused"] = True
             state.pop("model_retry", None)
+            for binding in state.get("model_bindings", {}).values():
+                binding.pop("unopened", None)
             self.store.save()
 
     @staticmethod
@@ -1204,6 +1220,10 @@ class BotMenu:
                 if evidence:
                     checks.expect(evidence, "native_sid", pane)
             checks.finish()
+            if saved:
+                # Once a real pane exists, "not opened yet" never applies again,
+                # whatever this check concludes (verified, retry or pause).
+                saved.pop("unopened", None)
             stage = "options"
             binding = await verify_model(
                 self.cli, self.native, bot.worktree, sid, pane, spec, saved, choice, bot_id=bot.id
