@@ -1136,19 +1136,29 @@ class BotMenu:
             self.store.save()
 
     @staticmethod
-    def _unopened_binding(spec, sid, evidence, bot):
-        if evidence and evidence.get("request"):
-            binding = {k: evidence[k] for k in ("sid", "request", "model", "effort") if k in evidence}
-            binding["sid"] = sid
-        else:
-            # Live model and effort stay unknown until the first real pane
-            # reports them, so an alias reported later is not a "conflict".
-            binding = {"sid": sid, "request": [spec.agent, spec.model, spec.effort], "model": None}
-        # No native_sid: the first real pane is adopted when Orca opens it.
-        binding.update(bot_id=bot.id, worktree=bot.worktree)
-        return binding
+    def _unopened(spec, sid, saved, choice, bot, *, fresh):
+        """A chat Orca launched lazily: proven owned, no pane until its first
+        message. Only a chat this bridge just created, or one it recorded as
+        such, qualifies; /clear, legacy and previously opened chats do not."""
+        spec.validate_target()
+        request = [spec.agent, spec.model, spec.effort]
+        if not fresh:
+            if not (saved and saved.get("unopened") and saved.get("sid") == sid):
+                raise ValueError("Incomplete pane")
+            if saved.get("request") != request:
+                raise IdentityMismatch("preset")
+        if choice and choice.spec.agent != spec.agent:
+            raise IdentityMismatch("menu")
+        # Live model and effort stay unknown, and the pane unpinned, until the
+        # first real pane reports them and the normal check replaces this.
+        return {
+            "sid": sid, "request": request, "model": None, "unopened": True,
+            "bot_id": bot.id, "worktree": bot.worktree,
+        }
 
-    async def inspect_model(self, state, spec, sid, choice=None, *, allow_closed=False, expected_pane=None):
+    async def inspect_model(
+        self, state, spec, sid, choice=None, *, allow_closed=False, expected_pane=None, fresh=False
+    ):
         """No writes or success notices until this exact pane is verified."""
         bot = current.get()
         if bot is None:
@@ -1184,9 +1194,9 @@ class BotMenu:
             stage = "pane"
             places = target.get("places")
             if isinstance(places, list) and not places and expected_pane in (None, sid):
-                # A chat Orca just launched has no open pane yet. Ownership is
-                # already proven; trust the launch instead of refusing /new.
-                return sid, self._unopened_binding(spec, sid, saved or retry, bot)
+                # Orca opens the pane on the first message, with the chat ID as
+                # its pane ID. Refusing here made every /new fail.
+                return sid, self._unopened(spec, sid, saved, choice, bot, fresh=fresh)
             if not isinstance(places, list) or len(places) != 1:
                 raise ValueError("Incomplete pane")
             pane = self.bridge._native_session_id(sid, target)
@@ -1275,7 +1285,7 @@ class BotMenu:
             if created:
                 spec = self.store.launch_spec(spec)
                 sid = await self.bridge._create_session(spec)
-                _, binding = await self.inspect_model(state, spec, sid, choice)
+                _, binding = await self.inspect_model(state, spec, sid, choice, fresh=True)
         except ModelUnavailable as error:
             self._guard(peer, state, revision)
             self.invalidate_models(peer)
@@ -1905,7 +1915,8 @@ class BotMenu:
                             )
                             if existing is None:
                                 sid = None
-                        if not sid:
+                        launched = not sid
+                        if launched:
                             spec = self.store.launch_spec(spec)
                             sid = await app._create_session(spec)
                             if spec.key == "default" and target.id != route["original"]:
@@ -1918,7 +1929,7 @@ class BotMenu:
                     if target not in (await self._catalog(peer)).choices:
                         raise RouteError(UNAVAILABLE)
                     with use(target):
-                        _, binding = await self.inspect_model(state, spec, sid)
+                        _, binding = await self.inspect_model(state, spec, sid, fresh=launched)
                         state.setdefault("model_bindings", {})[spec.key] = binding
                         if state.pop("model_retry", None) or state.get("model_paused"):
                             state["pending_handoff_from"] = None

@@ -209,40 +209,102 @@ class ReuseTests(unittest.IsolatedAsyncioTestCase):
             self.assertNotRegex(app.store.path.read_text(), "first-private|batched-private")
             self.assertFalse(self.reads())
 
-    async def test_new_chat_without_open_pane_is_bound_not_refused(self):
-        # Orca launches a chat lazily: right after /new, agent show lists no
-        # pane yet. That must not be read as "unverifiable" and refuse /new.
+    def lazy_panes(self):
+        """Orca launches chats lazily: until the first message, agent show
+        lists the owned chat with no places; that message opens a pane whose
+        ID is the chat ID."""
         r = self.runtime
+        fresh, opened = set(), set()
+        cli, native = r.cli, r.native
+
+        async def show(*args, **kwargs):
+            result = await cli(*args, **kwargs)
+            if args[:2] == ("agent", "launch"):
+                sid = result["result"]["outcome"]["sessionId"]
+                self.launched[sid] = self.launched.pop(r.chats[sid])
+                r.chats[sid] = sid
+                fresh.add(sid)
+            elif args[:2] == ("agent", "show"):
+                sid = args[2].split(":", 1)[1]
+                if sid in fresh and sid not in opened:
+                    result["result"]["places"] = []
+            return result
+
+        async def rpc(method, params, **kwargs):
+            if method == "agentSession.send":
+                opened.add(params["envelope"]["sessionId"])
+            return await native(method, params, **kwargs)
+
+        return patch.multiple(r, cli=show, native=rpc), fresh, opened
+
+    async def test_new_chat_without_open_pane_is_bound_and_first_prompt_sent(self):
         for app, module in self.channels():
             with self.subTest(channel=module.__name__):
                 await self.send(app, "/bot 工作 助手")
                 await self.send(app, "/model")
-                fresh = set()
-                cli = r.cli
+                lazy, fresh, opened = self.lazy_panes()
+                with lazy:
+                    self.assertEqual(await self.send(app, "/new 2 hello"), "answer")
+                    sid = self.disk(app)["sessions"][KEY]
+                    self.assertIn(sid, fresh)
+                    self.assertIn(sid, opened)
+                    self.assertEqual(self.runtime.sent()[-1][1], sid)
+                    self.assertTrue(self.runtime.sent()[-1][2].endswith("hello"))
+                    self.assertFalse(self.disk(app).get("model_paused"))
+                    # The next message verifies the now-open pane normally.
+                    self.assertEqual(await self.send(app, "again"), "answer")
+                    binding = self.disk(app)["model_bindings"][KEY]
+                    self.assertEqual(binding["model"], "codex-demo")
+                    self.assertNotIn("unopened", binding)
+                    self.assertEqual(binding["native_sid"], sid)
 
-                async def lazy(*args, **kwargs):
-                    result = await cli(*args, **kwargs)
-                    if args[:2] == ("agent", "launch"):
-                        fresh.add(result["result"]["outcome"]["sessionId"])
-                    elif args[:2] == ("agent", "show") and args[2].split(":", 1)[1] in fresh:
-                        result["result"]["places"] = []
-                    return result
-
-                with patch.object(r, "cli", lazy):
+    async def test_new_chat_switch_alone_then_plain_message_opens_it(self):
+        for app, module in self.channels():
+            with self.subTest(channel=module.__name__):
+                await self.send(app, "/bot 工作 助手")
+                await self.send(app, "/model")
+                lazy, fresh, opened = self.lazy_panes()
+                with lazy:
                     reply = await self.send(app, "/new 2")
-                self.assertNotIn("无法核实", reply)
-                self.assertNotIn("未发送", reply)
-                state = self.disk(app)
-                sid = state["sessions"][KEY]
-                self.assertIn(sid, fresh)
-                self.assertIsNone(state["model_bindings"][KEY]["model"])
-                self.assertNotIn("native_sid", state["model_bindings"][KEY])
-                self.assertFalse(state.get("model_paused"))
-                # Once Orca opens the pane, the next message goes straight through
-                # and the binding learns the real live model.
-                self.assertEqual(await self.send(app, "hello"), "answer")
-                self.assert_target("codex", "hello")
-                self.assertEqual(self.disk(app)["model_bindings"][KEY]["model"], "codex-demo")
+                    self.assertNotIn("无法核实", reply)
+                    self.assertNotIn("未发送", reply)
+                    binding = self.disk(app)["model_bindings"][KEY]
+                    self.assertTrue(binding["unopened"])
+                    self.assertIsNone(binding["model"])
+                    self.assertNotIn("native_sid", binding)
+                    self.assertEqual(await self.send(app, "hello"), "answer")
+                    self.assertEqual(self.runtime.sent()[-1][1], self.disk(app)["sessions"][KEY])
+
+    async def test_paneless_chat_not_created_here_is_still_unverified(self):
+        # /clear drops the recorded pane; a legacy chat has no binding at all.
+        # Neither may be bound just because agent show lists no places.
+        r = self.runtime
+        for app, module in self.channels():
+            for case in ("cleared", "legacy"):
+                with self.subTest(channel=module.__name__, case=case):
+                    await self.send(app, "/bot 工作 助手")
+                    await self.send(app, "seed")
+                    state = app.store.peer(PEER)
+                    key = app.store.get_active_spec(PEER).key
+                    if case == "cleared":
+                        state["model_bindings"][key].pop("native_sid")
+                    else:
+                        state["model_bindings"].pop(key)
+                    app.store.save()
+                    app = self.app(module, app.config)
+                    self.reset_trace()
+                    cli = r.cli
+
+                    async def empty(*args, **kwargs):
+                        result = await cli(*args, **kwargs)
+                        if args[:2] == ("agent", "show"):
+                            result["result"]["places"] = []
+                        return result
+
+                    with patch.object(r, "cli", empty):
+                        self.assertNotEqual(await self.send(app, "blocked"), "answer")
+                    self.assertFalse(self.runtime.sent())
+                    self.assertNotIn("unopened", app.store.peer(PEER).get("model_bindings", {}).get(key, {}))
 
     async def test_switch_back_cannot_commit_inactive_bot_with_drifted_chat(self):
         for app, module in self.channels():
