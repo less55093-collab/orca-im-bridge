@@ -27,6 +27,7 @@ UNCONFIRMED = "本轮投递结果未确认，已保留跟踪。请先在 Orca �
 RESTORE = "原 Bot 暂不可用或无法核实归属。请先在 Orca 恢复原 Bot，核对工作区后发 /bot 重试。"
 PAUSED = "模型会话无法核实，已暂停转发，消息未发送。请发 /model 核对后重新选择，或发 /new 序号 新建。"
 MODEL_REFUSED = "目标会话的模型无法核实，已保留原选择，消息未发送。请发 /model 核对后用 /new 序号 新建。"
+DRIFT = "提示：这个会话在电脑上已换成 {live}，消息照常转发。要换回请发 /model。"
 RETRY = "暂时无法核实模型会话，消息未发送。将自动复查，请稍后发 /status 确认后重发，或发 /model 核对。"
 logger = logging.getLogger("orca.im.verification")
 BUSY = "还有消息或指令正在处理，请等回复完成后再切换 Bot。"
@@ -66,6 +67,16 @@ class ModelUnavailable(RouteError):
             self.reason = "incomplete"
         else:
             self.reason = "unavailable"
+
+
+# The owner may switch a chat's agent, model or effort on the desktop. That is
+# their choice, not a crossed wire: keep forwarding and tell them once. Only a
+# different Bot, workspace, host, chat or pane holds messages back.
+DRIFT_FIELDS = frozenset({"agent", "model", "effort", "alias", "menu"})
+
+
+def drifted(exc):
+    return isinstance(exc, IdentityMismatch) and bool(exc.args) and exc.args[0] in DRIFT_FIELDS
 
 
 @dataclass(frozen=True)
@@ -939,6 +950,7 @@ class BotMenu:
         self.checks = {}
         self.retry = {}
         self.last_log = {}
+        self.drift_seen = {}
         self.controls = {}
         self.reselect = set()
         self.commands = Counter()
@@ -1172,8 +1184,41 @@ class BotMenu:
             "bot_id": bot.id, "worktree": bot.worktree,
         }
 
+    async def _live_after_drift(self, sid, pane, bot, place):
+        """Re-prove everything except the model, and read what now runs."""
+        options = await self.native("agentSession.options", {"sessionId": pane}, timeout=5)
+        if options.get("ok", True) is not True:
+            raise ValueError("Unconfirmed options")
+        check = IdentityCheck()
+        live = options.get("current") if isinstance(options.get("current"), dict) else {}
+        for row in (options, live):
+            check.expect(row, "sessionId", pane)
+            check.expect(row, "botId", bot.id)
+            check.expect(row, "orcaSessionId", sid)
+            check.expect(row, "worktreeId", bot.worktree)
+        check.finish()
+        agent = options.get("agent") or live.get("agent") or (place or {}).get("agent")
+        model = model_id(live.get("model"))
+        effort = live.get("effort")
+        return " · ".join(str(x) for x in (agent, model, effort) if x) or "其他模型"
+
+    def _note_drift(self, peer, sid, live):
+        if not peer or self.drift_seen.get(sid) == live:
+            return
+        self.drift_seen[sid] = live
+        text = DRIFT.format(live=live)
+        if hasattr(self.bridge, "_send_notice"):
+            send = self.bridge._send_notice(peer, text)
+        elif hasattr(self.bridge, "wx"):
+            send = self.bridge.wx.send_text(peer, text)
+        else:
+            return
+        task = asyncio.ensure_future(send)
+        task.add_done_callback(lambda t: t.cancelled() or t.exception())
+
     async def inspect_model(
-        self, state, spec, sid, choice=None, *, allow_closed=False, expected_pane=None, fresh=False
+        self, state, spec, sid, choice=None, *, allow_closed=False, expected_pane=None, fresh=False,
+        peer=None,
     ):
         """No writes or success notices until this exact pane is verified."""
         bot = current.get()
@@ -1199,9 +1244,16 @@ class BotMenu:
                         checks.expect(evidence, "native_sid", expected_pane)
                     else:
                         expected_pane = evidence.get("native_sid")
-            target = await owned_chat(
-                self.cli, sid, check_missing=allow_closed, agent=spec.agent, expected_pane=expected_pane
-            )
+            drift = False
+            try:
+                target = await owned_chat(
+                    self.cli, sid, check_missing=allow_closed, agent=spec.agent, expected_pane=expected_pane
+                )
+            except IdentityMismatch as exc:
+                if not drifted(exc):
+                    raise
+                drift = True
+                target = await owned_chat(self.cli, sid, check_missing=allow_closed, expected_pane=expected_pane)
             checks.finish()
             if target is None:
                 if allow_closed:
@@ -1209,7 +1261,7 @@ class BotMenu:
                 raise ModelConflict(MODEL_REFUSED)
             stage = "pane"
             places = target.get("places")
-            if isinstance(places, list) and not places and expected_pane in (None, sid):
+            if not drift and isinstance(places, list) and not places and expected_pane in (None, sid):
                 # Orca opens the pane on the first message, with the chat ID as
                 # its pane ID. Refusing here made every /new fail.
                 return sid, self._unopened(spec, sid, saved, choice, bot, fresh=fresh)
@@ -1225,9 +1277,23 @@ class BotMenu:
                 # whatever this check concludes (verified, retry or pause).
                 saved.pop("unopened", None)
             stage = "options"
-            binding = await verify_model(
-                self.cli, self.native, bot.worktree, sid, pane, spec, saved, choice, bot_id=bot.id
-            )
+            if not drift:
+                try:
+                    binding = await verify_model(
+                        self.cli, self.native, bot.worktree, sid, pane, spec, saved, choice, bot_id=bot.id
+                    )
+                except IdentityMismatch as exc:
+                    if not drifted(exc):
+                        raise
+                    drift = True
+            if drift:
+                live = await self._live_after_drift(sid, pane, bot, places[0])
+                self._diagnose(sid, stage, "drift")
+                self._note_drift(peer, sid, live)
+                # Keep the original request: the chat stays under its menu key.
+                binding = dict(saved) if saved else {
+                    "sid": sid, "request": [spec.agent, spec.model, spec.effort], "model": None,
+                }
             binding.update(bot_id=bot.id, worktree=bot.worktree, native_sid=pane)
             return pane, binding
         except (IdentityMismatch, ModelConflict):
@@ -1256,7 +1322,8 @@ class BotMenu:
                 if retry and (retry["key"], retry["sid"]) != (spec.key, sid):
                     raise ModelConflict(PAUSED)
                 actual, binding = await self.inspect_model(
-                    state, spec, sid, choice, allow_closed=allow_closed and not retry, expected_pane=pane
+                    state, spec, sid, choice, allow_closed=allow_closed and not retry, expected_pane=pane,
+                    peer=peer,
                 )
                 guard()
                 if not actual and allow_closed:
@@ -1296,7 +1363,9 @@ class BotMenu:
         try:
             if not created:
                 if current.get():
-                    _, binding = await self.inspect_model(state, spec, sid, choice, allow_closed=not recovering)
+                    _, binding = await self.inspect_model(
+                        state, spec, sid, choice, allow_closed=not recovering, peer=peer
+                    )
                     created = binding is None
                     if created and choice and choice.reported_sid == sid:
                         raise ModelConflict(MODEL_REFUSED)

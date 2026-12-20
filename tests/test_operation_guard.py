@@ -25,14 +25,14 @@ class OperationTests(unittest.IsolatedAsyncioTestCase):
     watch = retry.RetryTests.watch
 
     async def conflict(self, app, pane):
-        self.launched[pane] = "gemini", "different"
+        self.foreign.add(pane)
         self.assertEqual((await app._dispatch_ipc("status", {}))["error"], bots.PAUSED)
         self.assertTrue(self.disk(app)["model_paused"])
         self.reset_trace()
         app.sender.send_text.reset_mock()
 
     async def restore(self, app, pane):
-        self.launched[pane] = "gemini", "gemini-demo"
+        self.foreign.discard(pane)
         selected = await app._dispatch_ipc("switch_model", {"model": "default"})
         self.assertTrue(selected["ok"])
         self.assertFalse(selected["created"])

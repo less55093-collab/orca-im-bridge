@@ -27,6 +27,9 @@ class IdentityTests(unittest.IsolatedAsyncioTestCase):
         routing.RoutingTests.setUp(self)
         r = self.runtime
         self.launched = {}
+        # Panes now reported under another Bot: a real crossed wire, unlike a
+        # model the owner switched on the desktop.
+        self.foreign = set()
         self.history = {}
         invoke, native = r.cli, r.native
 
@@ -59,6 +62,8 @@ class IdentityTests(unittest.IsolatedAsyncioTestCase):
             result = await native(method, params, **kwargs)
             if method == "agentSession.options":
                 result["current"] = {"model": self.launched[params["sessionId"]][1]}
+                if params["sessionId"] in self.foreign:
+                    result["botId"] = "someone-else"
             elif method == "agentSession.send":
                 pane = params["envelope"]["sessionId"]
                 text = params["body"]["blocks"][0]["text"]
@@ -66,6 +71,11 @@ class IdentityTests(unittest.IsolatedAsyncioTestCase):
             return result
 
         r.cli, r.native = cli, rpc
+
+    def assert_drift_notice(self, app, live):
+        notices = [c.args[1] for c in app.sender.send_text.await_args_list if "已换成" in c.args[1]]
+        self.assertTrue(notices, "no drift notice")
+        self.assertIn(live, notices[-1])
 
     def reset_trace(self):
         self.runtime.commands.clear()
@@ -272,7 +282,7 @@ class IdentityTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(await self.send(app, "/b Alpha recovered"), "answer")
                 self.assertEqual(len(r.page(saved["native"])["queuedMessages"]), 1)
 
-    async def test_numbered_prompt_rechecks_reported_agent_before_handoff(self):
+    async def test_numbered_prompt_follows_agent_switched_on_desktop(self):
         r = self.runtime
         for app, module in zip(self.apps, (wx, qq)):
             r.rows[1]["agent"] = "gemini"
@@ -289,12 +299,12 @@ class IdentityTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(self.launched[pane], ("codex", "codex-demo"))
                 self.launched[pane] = ("gemini", "gemini-demo")
                 await self.drain(app)
-            self.assertFalse(self.writes())
-            self.assertIn("/model", app.sender.send_text.await_args.args[1])
-            self.assertFalse(any(args[:2] == ("agent", "read") for _, args in r.commands))
+            self.assertTrue(r.sent()[-1][2].endswith("secret"))
+            self.assert_drift_notice(app, "gemini-demo")
             self.reset_trace()
-            self.assertIn("/model", await self.send(app, "/m 2 still-blocked"))
-            self.no_dispatch()
+            self.assertEqual(await self.send(app, "/m 2 next"), "answer")
+            self.assertEqual(r.sent()[-1][1], pane)
+            self.assertFalse(app.store.peer(PEER).get("model_paused"))
 
     async def test_reused_default_detects_changed_or_missing_live_model(self):
         r = self.runtime
@@ -302,7 +312,14 @@ class IdentityTests(unittest.IsolatedAsyncioTestCase):
         for app in self.apps:
             r.rows[1]["agent"] = "gemini"
             await self.send(app, "/bot 工作 助手")
-            for changed in ({"model": "different-model"}, {}, None):
+            self.assertIn("1. gemini-demo", await self.send(app, "/model"))
+            pane = r.chats[app.store.peer(PEER)["sessions"]["default"]]
+            self.launched[pane] = ("gemini", "different-model")
+            self.assertEqual(await self.send(app, "/m 1 switched-on-desktop"), "answer")
+            self.assert_drift_notice(app, "different-model")
+            self.launched[pane] = ("gemini", "gemini-demo")
+            # Missing or unreadable live options still wait for a recheck.
+            for changed in ({}, None):
                 self.assertIn("1. gemini-demo", await self.send(app, "/model"))
                 self.reset_trace()
 
@@ -321,6 +338,33 @@ class IdentityTests(unittest.IsolatedAsyncioTestCase):
             await self.send(app, "/model")
             self.assertEqual(await self.send(app, "/m 1 okay"), "answer")
             self.assert_target("gemini", "okay")
+
+    async def test_drift_notice_once_and_never_masks_a_crossed_wire(self):
+        r = self.runtime
+        for app in self.apps:
+            r.rows[1]["agent"] = "gemini"
+            await self.send(app, "/bot 工作 助手")
+            await self.send(app, "seed")
+            pane = r.chats[app.store.peer(PEER)["sessions"]["default"]]
+            self.launched[pane] = ("gemini", "switched")
+            for text in ("one", "two"):
+                self.assertEqual(await self.send(app, text), "answer")
+            notices = [c.args[1] for c in app.sender.send_text.await_args_list if "已换成" in c.args[1]]
+            self.assertEqual(len(notices), 1)
+            # A model switch together with another Bot's echo is still a hard stop.
+            native = r.native
+
+            async def foreign(method, params, **kwargs):
+                result = await native(method, params, **kwargs)
+                if method == "agentSession.options":
+                    result.update(agent="codex")
+                    result["current"]["botId"] = "someone-else"
+                return result
+
+            self.reset_trace()
+            with patch.object(r, "native", foreign):
+                self.assertEqual(await self.send(app, "blocked"), bots.PAUSED)
+            self.no_dispatch()
 
     async def test_resolved_model_alias_is_not_a_conflict(self):
         r = self.runtime
@@ -346,7 +390,7 @@ class IdentityTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(await self.send(app, "/m 2 verified"), "answer")
                 self.assert_target("codex", "verified")
 
-    async def test_live_model_changes_after_launch_prevent_handoff(self):
+    async def test_live_model_changed_after_launch_forwards_with_notice(self):
         r = self.runtime
         for app, module in zip(self.apps, (wx, qq)):
             r.rows[1]["agent"] = "gemini"
@@ -363,6 +407,8 @@ class IdentityTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(self.launched[pane], ("codex", "codex-demo"))
                 self.launched[pane] = ("codex", "codex-other")
                 await self.drain(app)
-            self.assertIn("/model", app.sender.send_text.await_args.args[1])
-            self.assertFalse(self.writes())
-            self.assertFalse(any(args[:2] == ("agent", "read") for _, args in r.commands))
+            # The owner switched the model on the desktop: forward, tell them once.
+            self.assertTrue(self.writes())
+            self.assertTrue(r.sent()[-1][2].endswith("private"))
+            self.assert_drift_notice(app, "codex-other")
+            self.assertFalse(app.store.peer(PEER).get("model_paused"))

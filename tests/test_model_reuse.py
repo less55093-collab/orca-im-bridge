@@ -70,7 +70,9 @@ class ReuseTests(unittest.IsolatedAsyncioTestCase):
         self.assert_target("gemini", "history-at-source")
         source = self.runtime.sent()[-1][1]
         if drift:
-            self.launched[target] = ("codex", "codex-other")
+            # Unsafe target: now reported under another Bot. A model merely
+            # switched on the desktop is followed instead (see drift tests).
+            self.foreign.add(target)
         menu = await self.send(app, "/model")
         self.assertIn("2. codex-demo", menu)
         self.assertIn("3. codex-other", menu)
@@ -138,17 +140,12 @@ class ReuseTests(unittest.IsolatedAsyncioTestCase):
             self.assertIsNone(self.disk(app)["pending_handoff_from"])
             self.assertFalse(self.runtime.launches())
 
-    async def test_typed_key_ipc_agent_drift_and_options_failure(self):
+    async def test_typed_key_ipc_waits_on_options_failure_then_follows_desktop_drift(self):
         r = self.runtime
         native = r.native
         for app, module in self.channels():
-            target, _ = await self.prepare(app)
+            target, _ = await self.prepare(app, drift=False)
             original = app.store.path.read_bytes()
-            for live in (("codex", "codex-other"), ("gemini", "codex-demo")):
-                self.launched[target] = live
-                self.assertIn("/new", await self.send(app, "/m " + KEY + " private"))
-                self.assertFalse((await app._dispatch_ipc("switch_model", {"model": KEY}))["ok"])
-            self.launched[target] = ("codex", "codex-demo")
 
             async def unavailable(method, params, target=target, **kwargs):
                 if method == "agentSession.options" and params["sessionId"] == target:
@@ -163,6 +160,14 @@ class ReuseTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(await self.send(app, "/m " + KEY + " recovered"), "answer")
             self.assertEqual(r.sent()[-1][1], target)
             self.assertIn("history-at-source", self.assert_target("codex", "recovered"))
+            for live in (("codex", "codex-other"), ("gemini", "codex-demo")):
+                self.launched[target] = live
+                self.assertEqual(await self.send(app, "/m " + KEY + " drifted"), "answer")
+                self.assertEqual(r.sent()[-1][1], target)
+                self.assertTrue((await app._dispatch_ipc("switch_model", {"model": KEY}))["ok"])
+                notices = [c.args[1] for c in app.sender.send_text.await_args_list if "已换成" in c.args[1]]
+                self.assertIn(live[0], notices[-1])
+            self.assertFalse(self.disk(app).get("model_paused"))
 
     async def test_legacy_conflict_blocks_ordinary_and_controls_until_explicit_repair(self):
         for app, module in self.channels():
@@ -176,7 +181,7 @@ class ReuseTests(unittest.IsolatedAsyncioTestCase):
             self.assertTrue(self.disk(app).get("model_paused"))
             self.assertIsNone(self.disk(app)["pending_handoff_from"])
             app = self.app(module, app.config)
-            self.launched[target] = ("codex", "codex-demo")
+            self.foreign.discard(target)
             for text in ("ordinary", "/compact", "/clear"):
                 self.assertIn("/model", await self.send(app, text))
             self.assertFalse((await app._dispatch_ipc("clear", {}))["ok"])
@@ -196,7 +201,7 @@ class ReuseTests(unittest.IsolatedAsyncioTestCase):
                 async with config.deadline(1):
                     while not app._debounce_batches.get(PEER):
                         await asyncio.sleep(0.001)
-                self.launched[target] = ("codex", "codex-other")
+                self.foreign.add(target)
                 await self.send(app, "batched-private")
             self.assertTrue(self.disk(app).get("model_paused"))
             self.assertIsNone(self.disk(app)["pending_handoff_from"])
@@ -346,7 +351,7 @@ class ReuseTests(unittest.IsolatedAsyncioTestCase):
             await self.send(app, "/m 2")
             await self.send(app, "/b Alpha")
             app = self.app(module, app.config)
-            self.launched[target] = ("codex", "codex-other")
+            self.foreign.add(target)
             before = app.store.path.read_bytes()
             self.reset_trace()
             self.assertIn("保留", await self.send(app, "/b 工作 助手 private"))
@@ -354,7 +359,7 @@ class ReuseTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(app.store.path.read_bytes(), before)
             self.assertTrue(app.store.original(PEER))
             self.no_dispatch()
-            self.launched[target] = ("codex", "codex-demo")
+            self.foreign.discard(target)
             self.assertEqual(await self.send(app, "/b 工作 助手 verified"), "answer")
             self.assertEqual(self.runtime.sent()[-1][1], target)
             self.assertNotIn("private", self.assert_target("codex", "verified"))
@@ -365,7 +370,7 @@ class ReuseTests(unittest.IsolatedAsyncioTestCase):
             await self.send(app, "/m 2")
             item = await self.park(app, module)
             self.assertEqual(item["native"], target)
-            self.launched[target] = ("codex", "codex-other")
+            self.foreign.add(target)
             self.reset_trace()
             app = self.app(module, app.config)
             self.assertIn("/new", await self.send(app, "second"))
@@ -426,7 +431,7 @@ class ReuseTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(await self.send(app, "/m 2 second"), "answer")
                 self.assertEqual(r.sent()[-1][1], target)
                 await self.send(app, "/m default")
-                self.launched[target] = ("codex", "fixed-v2")
+                self.foreign.add(target)
                 self.reset_trace()
                 app.sender.send_text.reset_mock()
                 for key in ("q", "quick"):
@@ -434,10 +439,14 @@ class ReuseTests(unittest.IsolatedAsyncioTestCase):
                 self.assertFalse((await app._dispatch_ipc("switch_model", {"model": "q"}))["ok"])
                 self.no_dispatch()
                 self.no_success(app)
-                self.launched[target] = ("codex", "fixed-v1")
+                self.foreign.discard(target)
                 self.assertEqual(await self.send(app, "/model quick verified"), "answer")
                 self.assertEqual(r.sent()[-1][1], target)
                 self.assertFalse(r.launches())
+                # The alias moving on (or a desktop switch) is followed with a notice.
+                self.launched[target] = ("codex", "fixed-v2")
+                self.assertEqual(await self.send(app, "moved"), "answer")
+                self.assertEqual(r.sent()[-1][1], target)
 
     async def test_bad_launch_or_state_write_never_commits_selection(self):
         r = self.runtime
@@ -453,8 +462,6 @@ class ReuseTests(unittest.IsolatedAsyncioTestCase):
         for app, module in self.channels():
             _, source = await self.prepare(app, drift=False)
             before = app.store.path.read_bytes()
-            with patch.object(r, "cli", wrong_model):
-                self.assertIn("/new", await self.send(app, "/new " + KEY + " private"))
             with patch.object(app.store, "save", side_effect=OSError("disk full")):
                 await self.send(app, "/m " + KEY + " not-saved")
             self.no_success(app)
@@ -464,8 +471,35 @@ class ReuseTests(unittest.IsolatedAsyncioTestCase):
             self.assertFalse(self.reads())
             self.assertEqual(await self.send(app, "still-original"), "answer")
             self.assertEqual(r.sent()[-1][1], source)
+            # Orca launching another model than asked is followed, with a notice.
+            with patch.object(r, "cli", wrong_model):
+                self.assertEqual(await self.send(app, "/new " + KEY + " launched"), "answer")
+            self.assertNotEqual(r.sent()[-1][1], source)
+            notices = [c.args[1] for c in app.sender.send_text.await_args_list if "已换成" in c.args[1]]
+            self.assertIn("codex-other", notices[-1])
 
-    async def test_final_native_check_before_send_prevents_late_change(self):
+    async def test_final_native_check_before_send_still_stops_crossed_wire(self):
+        for app, module in self.channels():
+            target, _ = await self.prepare(app, drift=False)
+            await self.send(app, "/m 2")
+            self.reset_trace()
+            original = app._context_journal_page
+
+            async def change(pane, *, limit, target=target, original=original):
+                page = await original(pane, limit=limit)
+                if pane == target and limit == 1:
+                    self.foreign.add(pane)
+                return page
+
+            with patch.object(app, "_context_journal_page", change):
+                self.assertIn("/new", await self.send(app, "must-not-send"))
+            self.assertFalse(self.writes())
+            self.assertTrue(self.disk(app).get("model_paused"))
+            self.assertIsNone(self.disk(app)["pending_handoff_from"])
+            self.assertIn("/new", await self.send(self.app(module, app.config), "still-blocked"))
+            self.assertFalse(self.writes())
+
+    async def test_late_desktop_model_change_before_send_is_followed(self):
         for app, module in self.channels():
             target, _ = await self.prepare(app, drift=False)
             await self.send(app, "/m 2")
@@ -479,12 +513,9 @@ class ReuseTests(unittest.IsolatedAsyncioTestCase):
                 return page
 
             with patch.object(app, "_context_journal_page", change):
-                self.assertIn("/new", await self.send(app, "must-not-send"))
-            self.assertFalse(self.writes())
-            self.assertTrue(self.disk(app).get("model_paused"))
-            self.assertIsNone(self.disk(app)["pending_handoff_from"])
-            self.assertIn("/new", await self.send(self.app(module, app.config), "still-blocked"))
-            self.assertFalse(self.writes())
+                self.assertEqual(await self.send(app, "switched"), "answer")
+            self.assertEqual(self.runtime.sent()[-1][1], target)
+            self.assertFalse(self.disk(app).get("model_paused"))
 
     async def test_live_options_lost_before_handoff_stay_blocked_while_unverified(self):
         r = self.runtime

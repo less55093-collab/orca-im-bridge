@@ -286,7 +286,7 @@ class WindowRoutingTests(unittest.IsolatedAsyncioTestCase):
             self.assertNotIn("switched", self.runtime.sent()[-1][2])
             self.assertFalse(any(c[:2] == ("agent", "read") for _, c in self.runtime.commands))
 
-    async def test_unique_alias_rejects_changed_suffix_and_agent_before_handoff(self):
+    async def test_unique_alias_follows_changed_suffix_and_agent(self):
         r = self.runtime
         self.aliases["moving"] = WINDOW
         self.rows = [{"id": "moving", "resolvedModel": WINDOW, "isDefault": True}]
@@ -297,7 +297,6 @@ class WindowRoutingTests(unittest.IsolatedAsyncioTestCase):
             await self.send(app, "/m default source-only")
             source = self.delivered(app, "source-only", "codex-demo")
             app = self.app(module, app.config)
-            before = app.store.path.read_bytes()
             for wrong in (
                 ("claude", "sonnet"),
                 ("claude", "sonnet[200k]"),
@@ -307,32 +306,27 @@ class WindowRoutingTests(unittest.IsolatedAsyncioTestCase):
                 self.launched[target] = wrong
                 self.assertIn("2. moving[1m]", await self.send(app, "/model"))
                 self.reset_trace()
-                self.assertIn("/new", await self.send(app, "/m 2 private"))
-                self.no_dispatch()
-                self.assertEqual(app.store.path.read_bytes(), before)
+                self.assertEqual(await self.send(app, "/m 2 followed"), "answer")
+                self.assertEqual(r.sent()[-1][1], target)
+                await self.send(app, "/m default")
             self.launched[target] = "claude", WINDOW
             await self.send(app, "/m gw restored")
             self.assertEqual(self.delivered(app, "restored"), target)
-            self.assertIn("source-only", r.sent()[-1][2])
-            self.assertNotIn("private", r.sent()[-1][2])
-            self.assertEqual(
-                [r.chats[c[2].split(":")[1]] for _, c in r.commands if c[:2] == ("agent", "read")], [source]
-            )
 
-    async def test_changed_active_window_pauses_until_explicit_new(self):
+    async def test_changed_active_window_is_followed_until_explicit_new(self):
         for app, module in self.channels(enabled=True):
             await self.send(app, "seed")
             pane = self.delivered(app, "seed")
             self.launched[pane] = "claude", "sonnet"
             app = self.app(module, app.config)
             self.reset_trace()
-            self.assertIn("/new", await self.send(app, "blocked"))
+            self.assertEqual(await self.send(app, "followed"), "answer")
+            self.assertEqual(self.runtime.sent()[-1][1], pane)
             app = self.app(module, app.config)
-            self.assertIn("/new", await self.send(app, "still-blocked"))
-            self.no_dispatch()
+            self.assertEqual(await self.send(app, "still-followed"), "answer")
+            self.assertEqual(self.runtime.sent()[-1][1], pane)
             await self.send(app, "/new window repaired")
             self.assertNotEqual(self.delivered(app, "repaired"), pane)
-            self.assertNotIn("blocked", self.runtime.sent()[-1][2])
 
     async def test_legacy_provider_format_and_long_id_round_trip_as_one_argument(self):
         for model in ("vendor/name@release:fast[128K]", "模型 演示 v2", "a" * 256):

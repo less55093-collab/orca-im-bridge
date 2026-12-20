@@ -87,13 +87,14 @@ class RetryTests(unittest.IsolatedAsyncioTestCase):
         for app, module in self.channels():
             with self.subTest(channel=module.__name__):
                 lazy, sid, opened = await self.opened_new_chat(app)
-                self.launched[sid] = ("codex", "codex-other")
+                self.foreign.add(sid)
                 self.assertEqual(await self.send(app, "x"), bots.PAUSED)
                 self.assertTrue(self.disk(app)["model_paused"])
                 self.assertNotIn("unopened", self.disk(app)["model_bindings"][reuse.KEY])
                 opened.discard(sid)
-                await self.send(app, "/model")
-                await self.send(app, "/m 2 retry")
+                menu = await self.send(app, "/model")
+                self.assertIn("1. codex-demo ← 当前", menu)
+                await self.send(app, "/m 1 retry")
                 self.assertTrue(self.disk(app)["model_paused"])
                 self.assertFalse(self.runtime.sent())
                 lazy.stop()
@@ -101,7 +102,16 @@ class RetryTests(unittest.IsolatedAsyncioTestCase):
     async def test_mixed_evidence_latches_conflict_before_incomplete_fields(self):
         for app, module in self.channels():
             await self.seed(app)
-            for field in ("model", "agent", "worktreeId", "botId", "orcaSessionId", "sessionId"):
+            for field in ("model", "agent"):
+                with self.subTest(channel=module.__name__, field=field):
+                    # A model switch with incomplete identity echoes waits for a recheck.
+                    live = {"agent": "", "model": "gemini-demo", field: "other"}
+                    with patch.object(self.runtime, "native", return_value={"sessionId": "", "current": live}):
+                        self.assertIn("自动复查", await self.send(app, "unproven"))
+                    self.assertFalse(self.disk(app).get("model_paused"))
+                    self.now.return_value += 61
+            self.no_dispatch()
+            for field in ("worktreeId", "botId", "orcaSessionId", "sessionId"):
                 with self.subTest(channel=module.__name__, field=field):
                     live = {"agent": "", "model": "gemini-demo", field: "other"}
                     with patch.object(self.runtime, "native", return_value={"sessionId": "", "current": live}):
@@ -211,11 +221,11 @@ class RetryTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(await self.send(app, "/b Alpha"), bots.RETRY)
             self.assertFalse(r.rpc)
             app = self.app(module, app.config)
-            self.launched[pane] = "gemini", "different"
+            self.foreign.add(pane)
             self.assertEqual(await self.send(app, "/b Alpha"), bots.PAUSED)
             self.assertEqual([op for _, op, _ in r.rpc], ["agentSession.options"])
             self.assertTrue(self.disk(app)["model_paused"])
-            self.launched[pane] = "gemini", "gemini-demo"
+            self.foreign.discard(pane)
             self.reset_trace()
             app = self.app(module, app.config)
             self.assertEqual(await self.send(app, "/b Alpha"), bots.PAUSED)
@@ -242,7 +252,7 @@ class RetryTests(unittest.IsolatedAsyncioTestCase):
             app = self.app(module, app.config)
             await self.send(app, "/m " + reuse.KEY)
             self.assertEqual(self.disk(app)["active_model"], reuse.KEY)
-            self.launched[pane] = "gemini", "different"
+            self.foreign.add(pane)
             self.reset_trace()
             await self.send(app, "/b Alpha blocked")
             self.assertEqual([(op, p["sessionId"]) for _, op, p in r.rpc], [("agentSession.options", pane)])
@@ -261,7 +271,7 @@ class RetryTests(unittest.IsolatedAsyncioTestCase):
                 async with app.bots.scope(PEER):
                     await app._seed_sessions(PEER)
                 self.assertFalse(r.rpc)
-            self.launched[pane] = "gemini", "different"
+            self.foreign.add(pane)
             self.assertEqual(await self.send(app, "/b Alpha"), bots.PAUSED)
             self.assertEqual([op for _, op, _ in r.rpc], ["agentSession.options"])
             self.assertIn(saved["operation"], str(self.disk(app)["pending_operations"]))
@@ -499,10 +509,10 @@ class RetryTests(unittest.IsolatedAsyncioTestCase):
             with patch.object(self.runtime, "native", side_effect=TimeoutError):
                 self.assertIn("自动复查", await self.send(app, "timeout"))
             app = self.app(module, app.config)
-            self.launched[pane] = ("gemini", "other")
+            self.foreign.add(pane)
             self.assertEqual(await self.send(app, "drift"), bots.PAUSED)
             self.assertTrue(self.disk(app)["model_paused"])
-            self.launched[pane] = ("gemini", "gemini-demo")
+            self.foreign.discard(pane)
             app = self.app(module, app.config)
             self.now.return_value += 100
             self.assertIsNone(await self.watch(app))
@@ -580,12 +590,25 @@ class RetryTests(unittest.IsolatedAsyncioTestCase):
     async def test_bot_worktree_agent_logical_and_native_mismatches_are_hard(self):
         for app, module in self.channels():
             pane = await self.seed(app)
-            for field in ("botId", "worktreeId", "agent", "orcaSessionId", "sessionId"):
+            for field in ("botId", "worktreeId", "orcaSessionId", "sessionId"):
                 reply = {"current": {"model": "gemini-demo"}, field: "other"}
                 with patch.object(self.runtime, "native", return_value=reply):
                     self.assertEqual(await self.send(app, "blocked"), bots.PAUSED, field)
                 self.assertTrue(self.disk(app)["model_paused"])
                 await self.send(app, "/m default")
+            # Another agent in the same owned chat is a desktop switch, not a crossed wire.
+            native = self.runtime.native
+
+            async def switched(method, params, **kwargs):
+                result = await native(method, params, **kwargs)
+                if method == "agentSession.options":
+                    result["agent"] = "other"
+                return result
+
+            with patch.object(self.runtime, "native", switched):
+                self.assertEqual(await self.send(app, "followed"), "answer")
+            self.assertFalse(self.disk(app).get("model_paused"))
+            self.reset_trace()
             sid = self.disk(app)["sessions"]["default"]
             self.runtime.chats[sid] = "different-pane"
             self.launched["different-pane"] = self.launched[pane]

@@ -194,8 +194,9 @@ class FullModelTests(unittest.IsolatedAsyncioTestCase):
             app = self.app(module, app.config)
             self.efforts[pane] = "low"
             self.reset_trace()
-            self.assertIn("/new", await self.send(app, "wrong-level"))
-            self.no_dispatch()
+            # Effort changed on the desktop: followed, and the owner is told.
+            self.assertEqual(await self.send(app, "other-level"), "answer")
+            self.assertEqual(self.runtime.sent()[-1][1], pane)
             await self.send(app, f"/new {AGENT}:{FAMILY}:high repaired")
             self.assert_launch(FAMILY, "high")
             self.delivered(app, "repaired", FAMILY, "high")
@@ -224,23 +225,17 @@ class FullModelTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(self.delivered(app, "by-number"), pane)
             self.assertEqual(len(self.runtime.launches()), 2)
 
-    async def test_unverified_suffix_is_never_a_model_alias(self):
+    async def test_unverified_suffix_is_followed_not_refused(self):
         for app, module in self.channels(preset=HIGH):
             await self.send(app, "history-at-source")
-            before = app.store.path.read_bytes()
             for wrong in (LOW, FAMILY, "gemini-demo:HIGH", HIGH + ":extra", "gemini-demo-high"):
                 self.aliases[HIGH] = wrong
                 self.reset_trace()
-                self.assertIn("/new", await self.send(app, "/m gateway private"))
-                self.assertFalse(self.writes())
-                self.assertFalse(any(c[:2] == ("agent", "read") for _, c in self.runtime.commands))
-                self.assertEqual(app.store.path.read_bytes(), before)
+                self.assertEqual(await self.send(app, "/m gateway private"), "answer")
+                self.assertFalse(app.store.peer(PEER).get("model_paused"))
             self.aliases.clear()
-            await self.send(app, "/m gw approved")
-            self.delivered(app, "approved")
-            self.assertNotIn("private", self.runtime.sent()[-1][2])
 
-    async def test_menu_alias_does_not_follow_a_later_catalog(self):
+    async def test_menu_alias_follows_a_later_catalog_with_notice(self):
         for app, module in self.channels(preset="moving"):
             self.models = [{"id": "moving", "resolvedModel": HIGH, "isDefault": True}]
             await self.send(app, "source")
@@ -248,48 +243,48 @@ class FullModelTests(unittest.IsolatedAsyncioTestCase):
             self.models = [{"id": "moving", "resolvedModel": LOW, "isDefault": True}]
             self.aliases["moving"] = LOW
             self.reset_trace()
-            self.assertIn("/new", await self.send(app, "/m 2 rejected"))
-            self.assertFalse(self.writes())
-            self.assertFalse(any(c[:2] == ("agent", "read") for _, c in self.runtime.commands))
-            await self.send(app, "/model")
-            await self.send(app, "/m 2 allowed")
-            self.delivered(app, "allowed", LOW)
+            self.assertEqual(await self.send(app, "/m 2 followed"), "answer")
+            self.delivered(app, "followed", LOW)
 
-    async def test_full_id_or_agent_drift_rejects_reuse_before_handoff(self):
+    async def test_full_id_or_agent_drift_is_followed_on_reuse(self):
         for app, module in self.channels(preset=HIGH):
             await self.send(app, "/m gw initial")
             pane = self.delivered(app, "initial")
             await self.send(app, "/m codex history-at-source")
             app = self.app(module, app.config)
-            before = app.store.path.read_bytes()
             self.reset_trace()
             for wrong in ((AGENT, LOW), ("codex", HIGH)):
+                # Switched on the desktop: reuse the same chat and say so.
                 self.launched[pane] = wrong
-                self.assertIn("/new", await self.send(app, "/m gw never-sent"))
-                self.no_dispatch()
-                self.assertEqual(app.store.path.read_bytes(), before)
+                self.assertEqual(await self.send(app, "/m gw switched"), "answer")
+                self.assertEqual(self.runtime.sent()[-1][1], pane)
+                self.assertFalse(app.store.peer(PEER).get("model_paused"))
+            self.assertTrue(any("已换成" in c.args[1] for c in app.sender.send_text.await_args_list))
             self.launched[pane] = (AGENT, HIGH)
             await self.send(app, "/m gw valid")
             self.assertEqual(self.delivered(app, "valid"), pane)
-            self.assertIn("history-at-source", self.runtime.sent()[-1][2])
-            self.assertNotIn("never-sent", self.runtime.sent()[-1][2])
 
     async def test_live_model_must_be_safe_and_exact(self):
         for app, module in self.channels(original=True):
             await self.send(app, "source")
             pane = self.delivered(app, "source")
             self.reset_trace()
-            for invalid in (False, "bad\nid", "a\u200b:b", "x" * 201, LOW):
+            for invalid in (False, "bad\nid", "a\u200b:b"):
                 self.launched[pane] = (AGENT, invalid)
                 notice = await self.send(app, "do-not-send")
                 self.assertIn("未发送", notice)
-                self.assertIn("/new" if config.model_id(invalid) else "自动复查", notice)
+                self.assertIn("自动复查", notice)
                 self.no_dispatch()
                 self.launched[pane] = (AGENT, HIGH)
                 await self.send(app, "/m default")
                 self.reset_trace()
             await self.send(app, "valid")
             self.assertEqual(self.delivered(app, "valid"), pane)
+            # A safe but different live model is a desktop switch: followed.
+            for other in (LOW, "x" * 201):
+                self.launched[pane] = (AGENT, other)
+                self.assertEqual(await self.send(app, "switched"), "answer")
+                self.assertEqual(self.runtime.sent()[-1][1], pane)
 
     async def test_ambiguous_alias_rows_are_not_numbered_or_trusted(self):
         self.models = [
