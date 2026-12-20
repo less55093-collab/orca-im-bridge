@@ -14,7 +14,7 @@ from copy import deepcopy
 from dataclasses import dataclass, replace
 from pathlib import Path
 
-from .config import ModelSpec, id_token, model_id, model_map, resolve
+from .config import ModelSpec, effort_id, id_token, model_id, model_map, resolve
 from .delivery import deliver_menu, guarded, require_current
 from .discovery import local_host
 from .mobile import MENU_TTL, IdentityCheck, IdentityMismatch, ModelMenu, verify_model
@@ -951,6 +951,7 @@ class BotMenu:
         self.retry = {}
         self.last_log = {}
         self.drift_seen = {}
+        self.drift_pending = {}
         self.controls = {}
         self.reselect = set()
         self.commands = Counter()
@@ -1185,27 +1186,39 @@ class BotMenu:
         }
 
     async def _live_after_drift(self, sid, pane, bot, place):
-        """Re-prove everything except the model, and read what now runs."""
+        """Re-prove everything except the model, and read what now runs.
+
+        Unreadable or partial options never count as a switch: they raise and
+        wait for a recheck, exactly like an unswitched chat."""
         options = await self.native("agentSession.options", {"sessionId": pane}, timeout=5)
-        if options.get("ok", True) is not True:
+        if not isinstance(options, dict) or options.get("ok", True) is not True:
             raise ValueError("Unconfirmed options")
+        live = options.get("current")
+        if not isinstance(live, dict):
+            raise ValueError("Missing live options")
         check = IdentityCheck()
-        live = options.get("current") if isinstance(options.get("current"), dict) else {}
         for row in (options, live):
             check.expect(row, "sessionId", pane)
             check.expect(row, "botId", bot.id)
             check.expect(row, "orcaSessionId", sid)
             check.expect(row, "worktreeId", bot.worktree)
         check.finish()
-        agent = options.get("agent") or live.get("agent") or (place or {}).get("agent")
         model = model_id(live.get("model"))
-        effort = live.get("effort")
-        return " · ".join(str(x) for x in (agent, model, effort) if x) or "其他模型"
+        if not model:
+            raise ValueError("Unconfirmed live model")
+        if live.get("effort") not in (None, "") and not effort_id(live.get("effort")):
+            raise ValueError("Invalid live effort")
+        agent = id_token(options.get("agent")) or id_token(live.get("agent")) or id_token((place or {}).get("agent"))
+        return " · ".join(x for x in (agent, model, effort_id(live.get("effort"))) if x)
 
-    def _note_drift(self, peer, sid, live):
-        if not peer or self.drift_seen.get(sid) == live:
+    def _note_drift(self, sid, live):
+        # Only recorded here; sent once the check or switch has committed.
+        self.drift_pending[sid] = live
+
+    def _flush_drift(self, peer, sid):
+        live = self.drift_pending.pop(sid, None)
+        if not live or not peer or self.drift_seen.get(sid) == live:
             return
-        self.drift_seen[sid] = live
         text = DRIFT.format(live=live)
         if hasattr(self.bridge, "_send_notice"):
             send = self.bridge._send_notice(peer, text)
@@ -1213,8 +1226,19 @@ class BotMenu:
             send = self.bridge.wx.send_text(peer, text)
         else:
             return
+        self.drift_seen[sid] = live
         task = asyncio.ensure_future(send)
-        task.add_done_callback(lambda t: t.cancelled() or t.exception())
+
+        def done(task, sid=sid, live=live):
+            if task.cancelled() or task.exception():
+                logger.warning("Model switch notice not delivered")
+                # Let the next check try again instead of staying silent.
+                if self.drift_seen.get(sid) == live:
+                    self.drift_seen.pop(sid)
+
+        task.add_done_callback(done)
+        if hasattr(self.bridge, "_track_turn_task"):
+            self.bridge._track_turn_task(task)
 
     async def inspect_model(
         self, state, spec, sid, choice=None, *, allow_closed=False, expected_pane=None, fresh=False,
@@ -1287,13 +1311,21 @@ class BotMenu:
                         raise
                     drift = True
             if drift:
+                # Only the model may differ: the preset itself must still hold.
+                spec.validate_target()
+                if saved and saved.get("request") != [spec.agent, spec.model, spec.effort]:
+                    raise IdentityMismatch("preset")
                 live = await self._live_after_drift(sid, pane, bot, places[0])
                 self._diagnose(sid, stage, "drift")
-                self._note_drift(peer, sid, live)
+                self._note_drift(sid, live)
                 # Keep the original request: the chat stays under its menu key.
                 binding = dict(saved) if saved else {
                     "sid": sid, "request": [spec.agent, spec.model, spec.effort], "model": None,
                 }
+            else:
+                # Back on the requested model: a later switch is news again.
+                self.drift_seen.pop(sid, None)
+                self.drift_pending.pop(sid, None)
             binding.update(bot_id=bot.id, worktree=bot.worktree, native_sid=pane)
             return pane, binding
         except (IdentityMismatch, ModelConflict):
@@ -1348,6 +1380,7 @@ class BotMenu:
                     # Concurrent arrivals must still run their own full check.
                     self.retry.pop(peer, None)
                     self._diagnose(peer, "identity", "recovered")
+            self._flush_drift(peer, sid)
             return actual
 
     async def activate(self, peer, spec, *, force_new, choice=None):
@@ -1429,6 +1462,7 @@ class BotMenu:
             self.generation[peer] += 1
             if hasattr(self.bridge, "wx"):
                 self.bridge.wx.isolate_quotes()
+        self._flush_drift(peer, sid)
         return sid, spec, created
 
     async def verified_source(self, peer, sid):

@@ -366,6 +366,85 @@ class IdentityTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(await self.send(app, "blocked"), bots.PAUSED)
             self.no_dispatch()
 
+    async def drifted_default(self, app):
+        r = self.runtime
+        r.rows[1]["agent"] = "gemini"
+        await self.send(app, "/bot 工作 助手")
+        await self.send(app, "seed")
+        pane = r.chats[app.store.peer(PEER)["sessions"]["default"]]
+        # The desktop switched this gemini chat to another agent entirely.
+        self.launched[pane] = ("codex", "codex-demo")
+        self.reset_trace()
+        return pane
+
+    async def test_agent_switch_with_unreadable_options_waits_for_recheck(self):
+        r = self.runtime
+        for app in self.apps:
+            await self.drifted_default(app)
+            native = r.native
+            for reply in ({}, {"current": None}, {"current": "bad"}, {"current": {}}):
+                async def options(method, params, reply=reply, **kwargs):
+                    if method == "agentSession.options":
+                        return reply
+                    return await native(method, params, **kwargs)
+
+                with patch.object(r, "native", options):
+                    self.assertIn("自动复查", await self.send(app, "unproven"))
+                self.assertFalse(app.store.peer(PEER).get("model_paused"))
+                app.bots.retry.clear()
+            self.no_dispatch()
+            self.assertFalse([c for c in app.sender.send_text.await_args_list if "已换成" in c.args[1]])
+
+    async def test_agent_switch_never_skips_the_preset_check(self):
+        for app in self.apps:
+            await self.drifted_default(app)
+            state = app.store.peer(PEER)
+            state["model_bindings"]["default"]["request"] = ["gemini", "other-preset", None]
+            app.store.save()
+            self.assertEqual(await self.send(app, "blocked"), bots.PAUSED)
+            self.no_dispatch()
+
+    async def test_drift_notice_is_sanitized_and_renewed_after_switching_back(self):
+        r = self.runtime
+        for app in self.apps:
+            pane = await self.drifted_default(app)
+            native = r.native
+
+            async def forged(method, params, **kwargs):
+                result = await native(method, params, **kwargs)
+                if method == "agentSession.options":
+                    result["agent"] = "codex\nFAKE"
+                    result["current"]["effort"] = "high\nFAKE_LINE"
+                return result
+
+            with patch.object(r, "native", forged):
+                self.assertIn("自动复查", await self.send(app, "bad-effort"))
+            app.bots.retry.clear()
+            self.assertEqual(await self.send(app, "first"), "answer")
+            notices = [c.args[1] for c in app.sender.send_text.await_args_list if "已换成" in c.args[1]]
+            self.assertEqual(len(notices), 1)
+            self.assertNotIn("FAKE", notices[0])
+            self.assertNotIn("\n", notices[0].split("已换成", 1)[1].split("，", 1)[0])
+            self.launched[pane] = ("gemini", "gemini-demo")
+            self.assertEqual(await self.send(app, "back"), "answer")
+            self.launched[pane] = ("codex", "codex-demo")
+            self.assertEqual(await self.send(app, "again"), "answer")
+            notices = [c.args[1] for c in app.sender.send_text.await_args_list if "已换成" in c.args[1]]
+            self.assertEqual(len(notices), 2)
+
+    async def test_no_drift_notice_when_the_switch_is_rolled_back(self):
+        r = self.runtime
+        for app in self.apps:
+            r.rows[1]["agent"] = "gemini"
+            await self.send(app, "/bot 工作 助手")
+            await self.send(app, "/m codex:codex-demo warm")
+            pane = r.sent()[-1][1]
+            await self.send(app, "/m default")
+            self.launched[pane] = ("codex", "codex-other")
+            with patch.object(app.store, "save", side_effect=OSError("disk full")):
+                await self.send(app, "/m codex:codex-demo not-saved")
+            self.assertFalse([c for c in app.sender.send_text.await_args_list if "已换成" in c.args[1]])
+
     async def test_resolved_model_alias_is_not_a_conflict(self):
         r = self.runtime
         cli, native = r.cli, r.native
